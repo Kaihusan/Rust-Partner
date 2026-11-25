@@ -1,0 +1,16 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Local runtime data / config
+*.toml.local
+/config.local.toml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Logs
+*.log
