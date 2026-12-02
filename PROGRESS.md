@@ -1,0 +1,276 @@
+# RustPartner — Progress & Lessons Learned
+
+## Milestone 3 (Animasi) — Selesai
+
+- Overlay transparan + always-on-top via DirectComposition (Windows) / compositor alpha (Linux).
+- Model Aemaeth skinned dari `assets/models/aemeath_idle.glb` dengan satu clip statis.
+- Semua animasi prosedural di atas clip dasar: idle (napas, weight shift, glance, rambut),
+  wave, dance, look-around, walk in-place.
+- Menu aksi 5 tombol (Idle/Wave/Dance/Look around/Walk); crossfade 0.22 s antar aksi.
+- Head tracking: spine1 → neck → head menoleh ke arah kursor.
+- Screenshot F12.
+
+## Milestone 4 (Desktop MVP) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Global cursor tracking | `src/platform.rs` | Win32 `GetCursorPos` + `ScreenToClient`; karakter mengikuti kursor di mana pun di desktop, bukan hanya di dalam window overlay. |
+| Click-through transparan | `src/platform.rs` | Toggle `WS_EX_TRANSPARENT` langsung via `GetWindowLongPtrW`/`SetWindowLongPtrW`. Tidak pakai `WS_EX_LAYERED` supaya tidak konflik dengan DirectComposition. Area karakter interaktif, area kosong click-through. |
+| Click-vs-drag | `src/app.rs` | Press + release di karakter → buka menu. Press + geser >5 px → drag window. Drag pakai koordinat layar (screen coords) supaya stabil, bukan client coords yang feedback loop. |
+| Autonomy scheduler | `src/autonomy.rs` | Rule-based, seeded RNG. Gesture otomatis (wave/dance/look-around) dengan durasi tetap lalu kembali idle. Cooldown antar gesture. Reaksi kursor dekat, greeting setelah user kembali dari idle 2+ menit, glance saat foreground app berubah. Pause saat menu/drag/fullscreen. |
+| Foreground/fullscreen awareness | `src/platform.rs` | `GetForegroundWindow` → process name + window title. Fullscreen detection: `GetWindowRect` vs `MonitorFromWindow` bounds, toleransi 2 px. Exclude `explorer.exe` (shell) dan `IsZoomed` (maximized ≠ fullscreen). |
+| Overlay hide saat fullscreen | `src/app.rs` | `window.set_visible(false)` saat app lain fullscreen. Opt-out via `RP_NO_HIDE_FULLSCREEN=1`. |
+| Logging | `src/main.rs` | `RP_LOG=debug/trace/warn/error/info`. |
+
+### Environment variables
+
+| Variable | Efek |
+|----------|------|
+| `RP_LOG` | Level logging: `trace`, `debug`, `info` (default), `warn`, `error`. |
+| `RP_MODEL` | Path GLB alternatif. |
+| `RP_ACTION` | Mulai di aksi tertentu (0–4). Disable autonomy by default. |
+| `RP_CAPTURE_DIR` | Rekam 14 frame ke folder (BMP). Disable autonomy by default. |
+| `RP_GAZE` | Override arah pandang, format `x,y`. Disable autonomy by default. |
+| `RP_MENU` | Buka menu saat start. |
+| `RP_AUTONOMY` | `1`/`on` paksa aktif, `0`/`off` paksa mati. Default: aktif kecuali ada diagnostik. |
+| `RP_AUTONOMY_FAST` | Interval pendek (2–4 s) untuk testing. |
+| `RP_NO_HIDE_FULLSCREEN` | Jangan sembunyikan overlay saat fullscreen. |
+| `RP_DEBUG_CONTEXT` | Log foreground window info setiap berubah. |
+
+### Pelajaran teknis
+
+1. **`windows-sys` 0.52 pakai `isize`/`HWND = isize`, bukan pointer.**
+   `.is_null()` tidak ada di `isize`; gunakan `== 0` untuk null check.
+
+2. **Maximized window bukan fullscreen.**
+   `GetWindowRect` pada window maximized mengembalikan rect yang lebih besar dari monitor (karena resize border tersembunyi: -8,-8,1928,1088 pada monitor 1920×1080). `IsZoomed()` harus dicek dan di-exclude dari deteksi fullscreen.
+
+3. **DWM extended frame bounds terlalu akurat untuk fullscreen check.**
+   `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` mengembalikan visible bounds yang persis sama dengan monitor untuk maximized windows, menyebabkan false positive. Solusi: pakai `GetWindowRect` saja + exclude `IsZoomed`.
+
+4. **Drag window harus pakai screen coordinates, bukan client coordinates.**
+   Client coords bergeser saat window bergerak, menyebabkan feedback loop (window loncat). Solusi: hitung `outer_position + client_pos` sebagai screen position, lalu delta dari screen ke screen.
+
+5. **`WS_EX_TRANSPARENT` tanpa `WS_EX_LAYERED`.**
+   winit's `set_cursor_hittest(false)` menambahkan `WS_EX_LAYERED` yang bisa konflik dengan DirectComposition swapchain. Manipulasi `GWL_EXSTYLE` langsung via `SetWindowLongPtrW` lebih aman.
+
+6. **`WS_EX_TRANSPARENT` harus di-clear saat menu terbuka.**
+   Kalau tidak, klik menu akan tembus ke app di belakang.
+
+7. **Autonomy harus di-pause saat menu terbuka, dragging, dan fullscreen.**
+   Kalau tidak, gesture otomatis bisa mengganggu interaksi user.
+
+8. **Global cursor polling di `about_to_wait` (~30 Hz) cukup smooth.**
+   Tidak perlu thread terpisah. Foreground/idle polling lebih mahal → 2× per detik sudah cukup.
+
+9. **Seeded RNG sederhana (xorshift64) cukup untuk autonomy.**
+   Tidak perlu `rand` crate. Seed dari `SystemTime::now().as_nanos()`.
+
+10. **`explorer.exe` shell window harus di-exclude dari fullscreen detection.**
+    Desktop dan taskbar explorer.exe bisa match fullscreen bounds.
+
+### Validasi yang sudah dilakukan
+
+- ✅ `cargo check --all-targets` clean
+- ✅ `cargo test` — 11 unit tests pass (5 autonomy: disabled, menu/drag pause, user action priority, scheduled gesture returns to idle, greeting after system idle; 6 perch: scaling, too-close rejection, maximized rejection, edge clamping, secondary monitor, overlay-height scaling)
+- ✅ Capture frames: gaze neutral, gaze left, gaze right — head tracking correct
+- ✅ Global cursor: karakter mengikuti kursor di luar window (cursor di kiri layar → menoleh kiri, cursor di kanan → menoleh kanan)
+- ✅ Click-through: `WS_EX_TRANSPARENT` aktif di area kosong, mati di area karakter
+- ✅ Click → menu → select action: verified via automated mouse_event
+- ✅ Drag: verified via automated mouse_event, window position bergeser sesuai delta
+- ✅ Autonomy: gesture otomatis muncul dan kembali ke idle, log verified
+- ✅ Fullscreen detection: maximized Edge tidak trigger hide (after fix), log confirmed
+
+### Struktur file
+
+```
+src/
+├── main.rs          # entry point, RP_LOG, module declarations
+├── app.rs           # state + ApplicationHandler: menu, drag, tick, autonomy wiring
+├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen
+├── autonomy.rs      # rule-based behavior scheduler + unit tests
+└── render/
+    ├── mod.rs           # Renderer: surface, pipeline, menu, gaze smoothing, screenshot
+    ├── gltf_loader.rs   # GLB loader, skinning, procedural gestures, apply_gaze
+    ├── animation.rs     # Action/ActionState
+    └── shader.wgsl
+```
+
+## Milestone 5 (Window Perch) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Perch placement | `src/perch.rs` | Fungsi murni `placement(window, monitor, overlay)` → posisi overlay + skala. Karakter diskalakan agar muat di ruang atas window; kaki menempel di tepi atas. Unit tests untuk scaling, window terlalu dekat atas, maximized, clamping tepi monitor, monitor sekunder, dan overlay yang di-resize. |
+| Foreground geometry | `src/platform.rs` | `foreground_geometry()` ringan (tanpa query process) untuk polling tiap tick: HWND, class, rect, monitor, fullscreen, shell/popup flags. `window_available()` memvalidasi window yang sedang di-perch. |
+| Perch state machine | `src/app.rs` | `perch_enabled`, target, posisi halus, `perch_hwnd`, `free_position`. Snap saat pindah window, smoothing ~100 ms saat window digeser. Suspend ke posisi bebas saat window maximized/minimized/kurang ruang; tetap armed untuk window berikutnya. |
+| Dynamic scale | `src/render/mod.rs` | `set_perch(active, scale)`; model diskalakan di sekitar telapak kaki (`anchor = -0.89 * (1 - scale)`) supaya kaki tetap di tepi window. Hitbox klik ikut skala. |
+| Toggle | `src/app.rs`, `src/platform.rs` | `RP_PERCH=1` saat start; **P** saat overlay fokus; **Ctrl+Alt+P** global via polling `GetAsyncKeyState` + edge detection. Drag dan klik karakter mematikan perch. |
+| Window filtering | `src/platform.rs`, `src/app.rs` | Skip own window, shell (Progman/WorkerW/taskbar), popup/tool window (`#32768`, `WS_EX_TOOLWINDOW`), fullscreen, minimized, maximized, dan ruang atas <180 px. |
+| Menu saat perch | `src/app.rs` | Menu digambar di top-left overlay; saat karakter diklik dalam mode perch, overlay kembali ke posisi bebas dulu agar menu terlihat. |
+
+### Pelajaran teknis
+
+1. **Skala harus di-anchor di telapak kaki, bukan di tengah model.**
+   Fitted box model berakhir di `y = -0.89`; telapak kaki ada di batas itu. Anchor
+   `-0.80` membuat kaki naik ~14 px saat karakter mengecil sehingga tampak melayang.
+   Anchor `-0.89` membuat kaki tetap menempel di tepi window.
+
+2. **Overlay boleh berada sebagian di atas layar.**
+   Saat perch pada window yang tidak terlalu tinggi, overlay 640×640 bisa berada di
+   `y` negatif. Windows menerima posisi negatif; hanya karakter yang perlu terlihat.
+   Jangan clamp posisi overlay ke work area, cukup clamp pusat karakter.
+
+3. **Foreground window cukup untuk perch, tapi query process terlalu mahal per tick.**
+   `GetForegroundWindow` + class + rect + monitor murah; query process name tetap
+   di poll 2 Hz untuk autonomy. `foreground_geometry()` dipisah dari
+   `foreground_window()`.
+
+4. **Popup dan tool window harus di-skip.**
+   Context menu (`#32768`) dan window `WS_EX_TOOLWINDOW` bisa menjadi foreground
+   sesaat; tanpa filter, karakter loncat ke atas menu. Shell class (desktop/taskbar)
+   juga di-skip.
+
+5. **Suspend berbeda dari disable.**
+   Saat window maximized/minimized/tidak ada ruang, karakter kembali ke posisi bebas
+   tapi mode perch tetap armed. Saat window perchable berikutnya fokus, karakter
+   langsung snap ke atasnya. `perch_target` dipakai sebagai penanda "sedang perch".
+
+6. **Drag harus mematikan perch dan menyimpan posisi akhir.**
+   Kalau tidak, karakter bisa snap balik ke window lama atau restore posisi bebas
+   yang stale. Drag memakai `disable_perch(false)` (jangan restore saat tombol masih
+   ditekan), lalu `free_position` diperbarui saat mouse dilepas.
+
+7. **Global hotkey tanpa message loop.**
+   `GetAsyncKeyState(VK_CONTROL/VK_MENU/'P')` di-poll 30 Hz + edge detection cukup
+   untuk Ctrl+Alt+P. Event `P` lokal harus di-skip saat Ctrl/Alt ditekan supaya
+   tidak toggle dua kali. `ModifiersChanged` perlu dilacak terpisah di winit 0.30
+   (`KeyEvent` tidak punya field modifiers).
+
+8. **Hitbox klik harus ikut skala perch.**
+   Karakter yang mengecil meninggalkan ruang kosong di overlay; hitbox lama membuat
+   area kosong ikut menangkap klik dan memblokir window di belakang.
+
+### Validasi yang sudah dilakukan
+
+- ✅ `cargo check --all-targets` clean
+- ✅ `cargo test` — 11 tests pass
+- ✅ Perch visual: window 900×500 di `(300,500)` → overlay `(430,-81,1070,559)`, skala 0.833, kaki tepat di title bar (screen capture)
+- ✅ Follow: window digeser ke `(500,600)` → overlay `(630,19,1270,659)`
+- ✅ Suspend: window maximized → overlay kembali ke `(200,160,840,800)`; restore → perch lagi
+- ✅ Toggle: `P` saat fokus dan `Ctrl+Alt+P` global (foreground tetap window lain) → off/on benar
+- ✅ Klik karakter saat perch → overlay kembali ke posisi bebas, menu terbuka, Wave berhasil dipilih
+- ✅ Drag saat perch → perch off (`restore_free=false`), overlay bergeser +150 px, tidak snap balik
+- ✅ Click-through tetap benar saat karakter mengecil (hitbox mengikuti skala)
+
+### Struktur file
+
+```
+src/
+├── main.rs          # entry point, RP_LOG, module declarations
+├── app.rs           # state + ApplicationHandler: menu, drag, perch, tick, autonomy wiring
+├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
+├── autonomy.rs      # rule-based behavior scheduler + unit tests
+├── perch.rs         # perch placement math + unit tests
+└── render/
+    ├── mod.rs           # Renderer: surface, pipeline, menu, gaze smoothing, perch scale, screenshot
+    ├── gltf_loader.rs   # GLB loader, skinning, procedural gestures, apply_gaze
+    ├── animation.rs     # Action/ActionState
+    └── shader.wgsl
+```
+
+## Milestone 6 (Kualitas Visual & Animasi) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Model HQ | `assets/models/aemeath_idle_hq.glb` | Rebuild dari `aemeath_idle.glb`: tekstur sumber 1024 px, 14 image, 8 material dengan normal map, tangen, 1 UV set, maks 4 influence, 1 clip idle 2 s. Hair/bangs normal scale 0.25 di-bake. |
+| PBR loader | `src/render/gltf_loader.rs` | Normal, metallic-roughness, occlusion, emissive, faktor material, alpha mode, color space texture, tangen. `Rig`/`load_rig` memisahkan skeleton+clip dari mesh. |
+| PBR shader | `src/render/shader.wgsl` | Normal mapping, occlusion, emissive, metallic-roughness sederhana, premultiplied alpha, tone mapping. Rekonstruksi Z untuk normal map RG-only. |
+| SSAA 2× | `src/render/mod.rs`, `src/render/blit.wgsl` | Scene offscreen 2× + fullscreen blit; turun ke 1× di atas 4096×4096 piksel. Menghindari MSAA yang menyebabkan device removal. |
+| Retargeting | `src/render/retarget.rs` | Mapping semantik UAL/Mixamo → Bip001, rest-direction alignment, yaw dari sumbu lateral, skala translasi pinggul dari panjang kaki, twist axial hanya pelvis/spine/head. Channel di-bake ke target-local. |
+| Clip eksternal | `assets/animations/` | UAL `Walk_Loop` (1,33 s) → Walk; Vuena `dance` (1,60 s) → Dance; Vuena `wave` (1,60 s) → Wave. Fallback prosedural bila tidak cocok. |
+| Diagnostik | `src/render/mod.rs`, `src/app.rs` | `RP_ANIMATIONS`, `RP_NO_RETARGET`; default model HQ. |
+
+### Pelajaran teknis
+
+1. **Texture lama bukan sumber masalah; normal map yang merusak tampilan.**
+   Base texture HQ cocok dengan PNG sumber. Normal map rambut full-strength membuat
+   highlight dan kain tampak pucat/“burik”; scale 0.25 + rekonstruksi normal RG-only
+   memulihkan warna dan detail.
+
+2. **Alpha `_D` bukan opacity untuk body/hair/bangs.**
+   Channel alpha di diffuse adalah mask. Memakainya sebagai opacity membuat karakter
+   tembus pandang. Hanya `Fx01_D` yang benar-benar blend.
+
+3. **MSAA tidak aman di GPU integrated ini.**
+   4× → `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)`; 2× ditolak karena
+   `Bgra8UnormSrgb` tidak mendukung sample count 2. SSAA 2× via texture offscreen
+   + blit memberi tepi lebih halus tanpa device removal.
+
+4. **Retargeting T-pose tidak bisa hanya menyalin delta rotasi world.**
+   Source T-pose punya twist besar saat swing diekstrak; delta penuh memutar mesh
+   lengan di porosnya. Solusi: arahkan bone target ke arah bone source, lalu
+   tambahkan twist axial hanya untuk pelvis/spine/head. Twist limb dibuang.
+
+5. **Rest pose dan proporsi harus dikompensasi terpisah.**
+   Yaw dari sumbu lateral kiri-kanan, skala translasi pinggul dari rasio panjang
+   kaki, dan arah bone dari child/parent. Tanpa itu kaki melayang atau badan miring.
+
+6. **Pemilihan source per aksi penting.**
+   Walk UAL lebih natural daripada walk Vuena; dance dan wave Vuena lebih baik
+   daripada clip UAL. Tidak ada satu library yang menang untuk semua gerakan.
+
+7. **Arah yaw `Bip001Head` terbalik terhadap ruang layar.**
+   Rotasi +Y lokal menoleh ke kanan karakter (kiri layar). Gaze harus memakai
+   `-dir.x` agar kursor di kanan layar menoleh ke kanan. Diverifikasi dengan
+   capture kursor kiri/kanan dan `RP_GAZE=±1`.
+
+### Validasi yang sudah dilakukan
+
+- ✅ `cargo fmt --all`, `cargo check --all-targets` clean (tanpa warning)
+- ✅ `cargo test --quiet` — 11 tests pass
+- ✅ Capture HQ 14 frame: menu, idle, look-around, wave, dance, walk — material,
+  tepi, dan pose benar
+- ✅ Retarget log: Walk 1,33 s/23 channel, Dance 1,60 s/23 channel, Wave 1,60 s/23 channel
+- ✅ Menu klik → Wave: menu tertutup, crossfade 0,22 s, clip wave berjalan (capture frame 8–13)
+- ✅ Autonomy fast: wave → idle → look → idle berulang, tanpa error
+- ✅ Window-perch dengan window uji 900×200 di (300,850): overlay (430,269,1070,909);
+  digeser +200 px → overlay (630,269,1270,909), kaki tetap di tepi window
+- ✅ Click-through: area kosong `WS_EX_TRANSPARENT=true`, area karakter `false`
+- ✅ Head tracking: kursor kanan → menoleh kanan, kursor kiri → kiri;
+  `RP_GAZE=1,0`/`-1,0` sesuai arah layar
+- ✅ Fallback prosedural via `RP_NO_RETARGET=1` untuk wave/dance/walk
+- ✅ Release startup: adapter → siap ~0,52 s (HQ load + retarget + GPU preparation)
+
+### Struktur file
+
+```
+src/
+├── main.rs          # entry point, RP_LOG, module declarations
+├── app.rs           # state + ApplicationHandler: menu, drag, perch, tick, autonomy wiring
+├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
+├── autonomy.rs      # rule-based behavior scheduler + unit tests
+├── perch.rs         # perch placement math + unit tests
+└── render/
+    ├── mod.rs           # Renderer: surface, SSAA, PBR pipeline, menu, gaze, perch scale, screenshot
+    ├── gltf_loader.rs   # GLB loader, skinning, materials, clip sampling, procedural gestures
+    ├── retarget.rs      # external clip retargeting onto the target skeleton
+    ├── animation.rs     # Action/ActionState
+    ├── shader.wgsl      # PBR, normal mapping, alpha, tone mapping
+    └── blit.wgsl        # fullscreen SSAA blit + menu compositing
+```
+
+## Next Steps
+
+- [ ] Library animasi lebih luas (idle variation, emote, duduk) + pemilihan clip per model
+- [ ] Auto-mapping bone untuk rig target non-Bip001
+- [ ] LLM chat integration (provider-agnostic)
+- [ ] Vision / screen awareness via LLM
+- [ ] Screen control (synthetic input) — harus ada permission system
+- [ ] Karakter 2D (sprite sheet) sebagai alternatif render mode
+- [ ] Settings window (ukuran, opacity, hotkey, dll)
