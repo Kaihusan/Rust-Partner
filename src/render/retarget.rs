@@ -474,14 +474,26 @@ fn retarget_clip(
             if twist_factor > 0.0 {
                 let source_delta =
                     source_rotation[bone.source] * bone.source_rest_rotation.inverse();
-                let source_swing = Quat::from_rotation_arc(bone.source_rest_direction, source_dir);
-                let twist = source_delta * source_swing.inverse();
-                let (axis, angle) = twist.to_axis_angle();
-                let signed = if axis.dot(source_dir) < 0.0 {
-                    -angle
-                } else {
-                    angle
-                } * twist_factor;
+                // Decompose the source's world delta into swing + twist about
+                // the bone's own axis. For end bones like the head the
+                // position-derived direction is parent-driven, so it cannot be
+                // used to isolate the twist: the residual axis ends up almost
+                // perpendicular and its sign flips mid-walk, snapping the head.
+                // Rotating the rest direction by the delta yields the true
+                // current bone axis instead.
+                let rotated_rest_dir =
+                    (source_delta * bone.source_rest_direction).normalize_or_zero();
+                let source_swing =
+                    Quat::from_rotation_arc(bone.source_rest_direction, rotated_rest_dir);
+                let twist = (source_delta * source_swing.inverse()).normalize();
+                // Project the twist onto its axis instead of calling
+                // to_axis_angle(): the projected angle stays continuous as the
+                // twist approaches zero, where the extracted axis is noise.
+                let signed = 2.0
+                    * Vec3::new(twist.x, twist.y, twist.z)
+                        .dot(rotated_rest_dir)
+                        .atan2(twist.w)
+                    * twist_factor;
                 if signed.abs() > 1e-4 {
                     target_world =
                         (Quat::from_axis_angle(desired_dir, signed) * target_world).normalize();
@@ -626,4 +638,56 @@ fn leg_length(world: &[Mat4], hips: usize, left_foot: usize, right_foot: usize) 
     let hip = world[hips].w_axis.y;
     let foot = (world[left_foot].w_axis.y + world[right_foot].w_axis.y) * 0.5;
     (hip - foot).abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walk clip must not make the spine or head snap between keys. A
+    /// swing-twist sign flip used to turn the head ~11-14 degrees in a single
+    /// frame around t=0.375s and t=1.083s.
+    #[test]
+    fn walk_axial_chain_stays_smooth() {
+        let target = gltf_loader::load(Path::new("assets/models/aemeath_idle_hq.glb")).unwrap();
+        let rig = gltf_loader::load_rig(Path::new("assets/animations/ual_animations.glb")).unwrap();
+        let index = rig
+            .clip_names
+            .iter()
+            .position(|name| name == "Walk_Loop")
+            .unwrap();
+        let channels = retarget_clip(&target, &rig, RigKind::Ual, index).unwrap();
+
+        let bones = [
+            "Bip001Pelvis",
+            "Bip001Spine",
+            "Bip001Spine1",
+            "Bip001Spine2",
+            "Bip001Neck",
+            "Bip001Head",
+        ];
+        let indices: Vec<usize> = bones
+            .iter()
+            .map(|name| find_bone(&target.node_names, name).unwrap())
+            .collect();
+        let mut previous: Vec<Option<Quat>> = vec![None; indices.len()];
+
+        for time in &channels[0].times {
+            let mut nodes = target.nodes.clone();
+            gltf_loader::apply_channels(&mut nodes, &channels, *time);
+            let world = world_rotations(&nodes);
+            for (slot, &bone) in indices.iter().enumerate() {
+                let current = world[bone];
+                if let Some(prev) = previous[slot] {
+                    let degrees = prev.dot(current).abs().clamp(-1.0, 1.0).acos().to_degrees();
+                    assert!(
+                        degrees < 4.0,
+                        "{} snapped {degrees:.2} degrees at t={time:.4}",
+                        bones[slot]
+                    );
+                }
+                previous[slot] = Some(current);
+            }
+        }
+    }
 }

@@ -230,10 +230,24 @@ src/
    `-dir.x` agar kursor di kanan layar menoleh ke kanan. Diverifikasi dengan
    capture kursor kiri/kanan dan `RP_GAZE=±1`.
 
+8. **Swing-twist end bone tidak boleh memakai arah parent→bone.**
+   Untuk `Bip001Head` (tanpa child), arah parent→bone digerakkan oleh leher,
+   bukan rotasi kepala. Residual twist-nya jadi hampir tegak lurus terhadap
+   sumbu bone, dan tanda sumbu berbalik di tengah walk (`t≈0,375 s` dan
+   `t≈1,083 s`), membuat kepala menyentak 11–14° dalam satu frame. Solusi:
+   putar rest direction dengan delta world untuk mendapat sumbu bone yang
+   sebenarnya, lalu hitung sudut twist lewat proyeksi quaternion
+   (`2·atan2(dot(q.xyz, axis), q.w)`) agar kontinu di sekitar nol. Regression
+   test memastikan seluruh rantai axial tidak melompat >4° per key.
+
 ### Validasi yang sudah dilakukan
 
 - ✅ `cargo fmt --all`, `cargo check --all-targets` clean (tanpa warning)
-- ✅ `cargo test --quiet` — 11 tests pass
+- ✅ `cargo test --quiet` — 12 tests pass (termasuk
+  `walk_axial_chain_stays_smooth`: delta rotasi world pelvis/spine/neck/head
+  <4° per key; sebelumnya head 11–14°)
+- ✅ Capture walk 14 frame setelah fix: kepala halus, tidak ada snap; wave dan
+  dance tetap benar
 - ✅ Capture HQ 14 frame: menu, idle, look-around, wave, dance, walk — material,
   tepi, dan pose benar
 - ✅ Retarget log: Walk 1,33 s/23 channel, Dance 1,60 s/23 channel, Wave 1,60 s/23 channel
