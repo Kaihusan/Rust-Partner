@@ -11,10 +11,24 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId};
 
-use crate::autonomy::{Autonomy, Context as AutonomyContext};
+use crate::autonomy::{ACTION_IDLE, ACTION_WALK, Autonomy, Context as AutonomyContext, Decision};
+use crate::partner::{Context as PartnerContext, Partner};
 use crate::perch;
 use crate::platform;
-use crate::render::{RenderStatus, Renderer};
+use crate::render::{RenderStatus, Renderer, ui};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UiMode {
+    None,
+    Menu {
+        anchor: Vec2,
+        hover: Option<ui::MenuItem>,
+    },
+    Settings {
+        hover: Option<ui::SettingsItem>,
+    },
+    Chat,
+}
 
 pub struct App {
     window: Option<std::sync::Arc<Window>>,
@@ -30,9 +44,18 @@ pub struct App {
     last_pointer: Option<Vec2>,
     gaze_override: Option<Vec2>,
     animation_started: Option<Instant>,
+    last_tick: Option<f32>,
     current_action: u32,
-    menu_open: bool,
-    menu_hover: Option<usize>,
+    manual_action: bool,
+    ui: UiMode,
+    chat_text: String,
+    last_character_click: Option<(f32, f64, f64)>,
+    partner: Partner,
+    speech_override: Option<String>,
+    expression_override: bool,
+    walk_until: f32,
+    walk_direction: i32,
+    walk_accum: f64,
     click_through: bool,
     own_hwnd: Option<isize>,
     autonomy: Autonomy,
@@ -54,6 +77,7 @@ pub struct App {
     perch_geometry: Option<platform::ForegroundGeometry>,
     perch_hotkey_down: bool,
     free_position: Option<PhysicalPosition<i32>>,
+    exit_after: Option<f32>,
 }
 
 impl Default for App {
@@ -72,9 +96,18 @@ impl Default for App {
             last_pointer: None,
             gaze_override: None,
             animation_started: None,
-            current_action: 0,
-            menu_open: false,
-            menu_hover: None,
+            last_tick: None,
+            current_action: ACTION_IDLE,
+            manual_action: false,
+            ui: UiMode::None,
+            chat_text: String::new(),
+            last_character_click: None,
+            partner: Partner::new(0.0),
+            speech_override: None,
+            expression_override: false,
+            walk_until: 0.0,
+            walk_direction: 0,
+            walk_accum: 0.0,
             click_through: false,
             own_hwnd: None,
             autonomy: Autonomy::new(false, false),
@@ -96,11 +129,10 @@ impl Default for App {
             perch_geometry: None,
             perch_hotkey_down: false,
             free_position: None,
+            exit_after: None,
         }
     }
 }
-
-const MENU_BUTTONS: [&str; 5] = ["Idle", "Wave", "Dance", "Look around", "Walk"];
 
 fn in_character_area(x: f64, y: f64, width: f64, height: f64, scale: f32) -> bool {
     // The character is centered horizontally and anchored by the soles near the
@@ -112,20 +144,6 @@ fn in_character_area(x: f64, y: f64, width: f64, height: f64, scale: f32) -> boo
     let top = feet - height * 0.80 * scale as f64;
     let bottom = feet + height * 0.03;
     x >= cx - half_width && x <= cx + half_width && y >= top && y <= bottom
-}
-
-fn menu_button_at(x: f64, y: f64) -> Option<usize> {
-    // Match the rectangles drawn by the renderer exactly: 190 px wide, 43 px
-    // tall, with 6 px gaps, starting at (18, 18).
-    if !(18.0..208.0).contains(&x) {
-        return None;
-    }
-    let local = y - 18.0;
-    if !(0.0..(MENU_BUTTONS.len() as f64 * 49.0)).contains(&local) {
-        return None;
-    }
-    let index = (local / 49.0) as usize;
-    (local % 49.0 < 43.0).then_some(index)
 }
 
 fn normalized_pointer(x: f64, y: f64, width: f64, height: f64) -> Option<Vec2> {
@@ -166,19 +184,132 @@ impl App {
         Some((outer.x as f64 + position.x, outer.y as f64 + position.y))
     }
 
-    fn open_menu(&mut self) {
-        // The menu is drawn at the overlay's top-left. A perched overlay can be
-        // partially above the screen, so return to the free position first.
+    fn ui_open(&self) -> bool {
+        !matches!(self.ui, UiMode::None)
+    }
+
+    fn stop_following(&mut self) {
+        // The menu, settings, and chat are drawn at the overlay's normal size;
+        // return from a scaled perch first so their hit boxes stay on screen.
         if self.perch_enabled {
             self.disable_perch(true);
         }
-        self.menu_open = true;
-        self.menu_hover = None;
+    }
+
+    fn open_menu(&mut self, anchor: Vec2, now: f32) {
+        self.stop_following();
+        self.finish_walk(now);
+        self.ui = UiMode::Menu {
+            anchor,
+            hover: None,
+        };
+        self.chat_text.clear();
+        self.autonomy.defer(now, 3.0);
         self.click_through = false;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_action_menu(true, None);
+        tracing::debug!("context menu opened");
+        self.push_ui(now);
+    }
+
+    fn open_settings(&mut self, now: f32) {
+        self.stop_following();
+        self.finish_walk(now);
+        self.ui = UiMode::Settings { hover: None };
+        self.chat_text.clear();
+        self.autonomy.defer(now, 3.0);
+        self.click_through = false;
+        tracing::debug!("settings opened");
+        self.push_ui(now);
+    }
+
+    fn open_chat(&mut self, now: f32) {
+        self.stop_following();
+        self.finish_walk(now);
+        self.ui = UiMode::Chat;
+        self.chat_text.clear();
+        self.autonomy.defer(now, 3.0);
+        self.click_through = false;
+        if let Some(window) = &self.window {
+            window.focus_window();
         }
-        tracing::debug!("menu opened");
+        tracing::debug!("chat opened");
+        self.push_ui(now);
+    }
+
+    fn close_ui(&mut self, now: f32) {
+        self.ui = UiMode::None;
+        self.chat_text.clear();
+        self.autonomy.defer(now, 2.0);
+        tracing::debug!("ui closed");
+        self.push_ui(now);
+    }
+
+    fn activate_setting(&mut self, item: ui::SettingsItem, now: f32) {
+        tracing::debug!(?item, "setting activated");
+        match item {
+            ui::SettingsItem::Language => {
+                self.partner.toggle_language();
+                self.partner.language_changed(now);
+            }
+            ui::SettingsItem::Autonomy => {
+                let enabled = !self.autonomy.enabled();
+                self.autonomy.set_enabled(enabled);
+                if !enabled {
+                    self.finish_walk(now);
+                }
+            }
+            ui::SettingsItem::Perch => self.toggle_perch(now),
+            ui::SettingsItem::Close => self.close_ui(now),
+        }
+        self.push_ui(now);
+    }
+
+    fn send_chat(&mut self, now: f32) {
+        let text = std::mem::take(&mut self.chat_text);
+        if text.trim().is_empty() {
+            return;
+        }
+        tracing::debug!(chars = text.chars().count(), "chat sent");
+        self.partner.chat(now, &text);
+        self.autonomy.defer(now, 4.0);
+    }
+
+    fn push_ui(&mut self, now: f32) {
+        let language = self.partner.language;
+        let speech = if let Some(text) = &self.speech_override {
+            Some((text.clone(), 1.0))
+        } else {
+            self.partner
+                .speech(now)
+                .map(|speech| (speech.text, speech.alpha))
+        };
+        let expression = (!self.expression_override).then(|| self.partner.expression(now));
+        let (menu, menu_hover, settings, settings_hover, chat_open) = match self.ui {
+            UiMode::None => (None, None, false, None, false),
+            UiMode::Menu { anchor, hover } => (Some(anchor), hover, false, None, false),
+            UiMode::Settings { hover } => (None, None, true, hover, false),
+            UiMode::Chat => (None, None, false, None, true),
+        };
+        let caret = ((now * 1.8) as i32) % 2 == 0;
+        let chat_text = chat_open.then(|| self.chat_text.clone());
+        let autonomy = self.autonomy.enabled();
+        let perch = self.perch_enabled;
+        let online = self.partner.online();
+
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        renderer.set_language(language);
+        match speech {
+            Some((text, alpha)) => renderer.set_speech(Some(text), alpha),
+            None => renderer.set_speech(None, 0.0),
+        }
+        if let Some(expression) = expression {
+            renderer.set_expression(expression, 1.0);
+        }
+        renderer.set_menu(menu, menu_hover);
+        renderer.set_settings(settings, settings_hover);
+        renderer.set_chat(chat_text, caret);
+        renderer.set_ui_status(autonomy, perch, online);
     }
 
     /// Stop following the active window. `restore_free` puts the overlay back
@@ -225,11 +356,10 @@ impl App {
     fn toggle_perch(&mut self, now: f32) {
         if self.perch_enabled {
             self.disable_perch(true);
+            self.push_ui(now);
             return;
         }
-        if self.menu_open {
-            self.close_menu(now, true);
-        }
+        self.finish_walk(now);
         self.free_position = self
             .window
             .as_ref()
@@ -239,13 +369,19 @@ impl App {
         self.perch_target = None;
         self.perch_hwnd = None;
         tracing::info!("perch enabled");
+        self.push_ui(now);
     }
 
     /// Follow the active window's top edge. Geometry is polled every tick so a
     /// window being dragged carries the character with it; the process/title
     /// query used by autonomy stays on its slower cadence.
     fn update_perch(&mut self, window: &Window, overlay: (f64, f64)) {
-        if !self.perch_enabled || self.menu_open || self.dragging || self.pressed_on_character {
+        if !self.perch_enabled
+            || self.ui_open()
+            || self.dragging
+            || self.pressed_on_character
+            || self.current_action == ACTION_WALK
+        {
             return;
         }
         if overlay.0 <= 0.0 || overlay.1 <= 0.0 {
@@ -331,33 +467,156 @@ impl App {
         self.perch_scale = target.scale;
     }
 
-    fn close_menu(&mut self, now: f32, defer: bool) {
-        self.menu_open = false;
-        self.menu_hover = None;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_action_menu(false, None);
+    fn walk_bounds(window: &Window) -> Option<(i32, i32)> {
+        let monitor = window.current_monitor()?;
+        let origin = monitor.position();
+        let size = monitor.size();
+        let overlay = window.outer_size();
+        let min = origin.x;
+        let max = origin.x + size.width as i32 - overlay.width as i32;
+        Some((min, max.max(min)))
+    }
+
+    fn begin_walk(&mut self, duration: f32, now: f32) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let Some((min, max)) = Self::walk_bounds(&window) else {
+            return;
+        };
+        if max <= min {
+            return;
         }
-        if defer {
-            self.autonomy.defer(now, 3.0);
+        let position = window
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(min, 0));
+        let left_space = position.x - min;
+        let right_space = max - position.x;
+        self.walk_direction = if left_space > right_space { -1 } else { 1 };
+        self.walk_accum = 0.0;
+        self.walk_until = now + duration.max(0.5);
+        self.current_action = ACTION_WALK;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_action(ACTION_WALK, now);
+            renderer.set_facing(self.walk_direction);
+        }
+        tracing::info!(
+            direction = self.walk_direction,
+            duration,
+            x = position.x,
+            min,
+            max,
+            "autonomous walk started"
+        );
+    }
+
+    fn finish_walk(&mut self, now: f32) {
+        if self.current_action == ACTION_WALK || self.walk_until > 0.0 {
+            let x = self
+                .window
+                .as_ref()
+                .and_then(|window| window.outer_position().ok())
+                .map(|position| position.x);
+            tracing::info!(x, "autonomous walk finished");
+            self.current_action = ACTION_IDLE;
+            self.walk_until = 0.0;
+            self.walk_direction = 0;
+            self.walk_accum = 0.0;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_action(ACTION_IDLE, now);
+                renderer.set_facing(0);
+            }
+            self.free_position = self
+                .window
+                .as_ref()
+                .and_then(|window| window.outer_position().ok());
+            self.autonomy.defer(now, 4.0);
         }
     }
 
-    fn select_action(&mut self, action: u32, now: f32) {
+    fn set_idle(&mut self, now: f32) {
+        self.current_action = ACTION_IDLE;
+        self.walk_until = 0.0;
+        self.walk_direction = 0;
+        self.walk_accum = 0.0;
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_idle_time(now);
-            renderer.set_action(action, now);
-            renderer.set_action_menu(false, None);
+            renderer.set_action(ACTION_IDLE, now);
+            renderer.set_facing(0);
         }
-        self.current_action = action;
-        self.menu_open = false;
-        self.menu_hover = None;
-        self.click_through = false;
-        self.autonomy.user_action(now);
-        tracing::debug!(action, "action selected");
+        self.free_position = self
+            .window
+            .as_ref()
+            .and_then(|window| window.outer_position().ok());
     }
 
-    /// Poll desktop state and drive gaze, click-through, and autonomy. Called
-    /// from `about_to_wait` at roughly 30 Hz.
+    fn update_walk(&mut self, window: &Window, now: f32, dt: f64) {
+        if self.current_action != ACTION_WALK {
+            return;
+        }
+        if self.manual_action {
+            return;
+        }
+        if now >= self.walk_until || self.ui_open() || self.dragging {
+            self.finish_walk(now);
+            return;
+        }
+        let Some((min, max)) = Self::walk_bounds(window) else {
+            self.finish_walk(now);
+            return;
+        };
+        if max <= min {
+            self.finish_walk(now);
+            return;
+        }
+        let Ok(position) = window.outer_position() else {
+            self.finish_walk(now);
+            return;
+        };
+        self.walk_accum += self.walk_direction as f64 * 95.0 * dt;
+        let whole = self.walk_accum.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.walk_accum -= whole;
+        let next = (position.x as f64 + whole).round() as i32;
+        let clamped = next.clamp(min, max);
+        if clamped != position.x {
+            let _ = window.set_outer_position(PhysicalPosition::new(clamped, position.y));
+        }
+        if clamped <= min || clamped >= max {
+            self.finish_walk(now);
+        }
+    }
+
+    fn apply_decision(&mut self, decision: Decision, now: f32) {
+        match decision {
+            Decision::Action(action) => {
+                self.walk_until = 0.0;
+                self.walk_direction = 0;
+                self.walk_accum = 0.0;
+                self.current_action = action;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_action(action, now);
+                    renderer.set_facing(0);
+                }
+                tracing::debug!(action, "autonomy action");
+            }
+            Decision::Walk { duration } => self.begin_walk(duration, now),
+            Decision::Idle => {
+                // The scheduler's walk timer and the app's walk timer expire at
+                // the same moment. Finish explicitly so the end position is
+                // stored and the next walk can choose a fresh direction.
+                if self.current_action == ACTION_WALK {
+                    self.finish_walk(now);
+                } else {
+                    self.set_idle(now);
+                }
+            }
+        }
+    }
+
+    /// Poll desktop state and drive gaze, click-through, autonomy, and the
+    /// partner. Called from `about_to_wait` at roughly 30 Hz.
     fn tick(&mut self) {
         let Some(now) = self.elapsed() else {
             return;
@@ -370,6 +629,11 @@ impl App {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
+        let dt = self
+            .last_tick
+            .map(|last| (now - last).clamp(0.0, 0.1) as f64)
+            .unwrap_or(0.0);
+        self.last_tick = Some(now);
 
         // Global Ctrl+Alt+P toggle. The overlay rarely has keyboard focus, so
         // poll the keys and toggle only on the rising edge.
@@ -408,10 +672,10 @@ impl App {
             }
         }
 
-        // The whole window is interactive while the menu is open or the window
+        // The whole window is interactive while a panel is open or the window
         // is being dragged. Otherwise only the character's bounding box is.
         let interactive = !platform::GLOBAL_CURSOR
-            || self.menu_open
+            || self.ui_open()
             || self.dragging
             || self.pressed_on_character
             || self
@@ -460,29 +724,39 @@ impl App {
             }
         }
 
-        let foreground = self
-            .foreground
-            .as_ref()
-            .filter(|foreground| Some(foreground.hwnd) != self.own_hwnd);
-        let decision = {
-            let context = AutonomyContext {
-                now,
-                current_action: self.current_action,
-                menu_open: self.menu_open,
-                dragging: self.dragging,
-                pointer,
-                idle_seconds: self.idle_seconds,
-                foreground,
-                fullscreen: self.fullscreen_active,
+        let busy = self.ui_open() || self.dragging || self.fullscreen_active;
+        let foreground_process = self.foreground.as_ref().map(|f| f.process.clone());
+        self.partner.tick(PartnerContext {
+            now,
+            idle_seconds: self.idle_seconds,
+            foreground_process: foreground_process.as_deref(),
+            busy,
+        });
+        self.push_ui(now);
+
+        if !self.manual_action {
+            let decision = {
+                let foreground = self
+                    .foreground
+                    .as_ref()
+                    .filter(|foreground| Some(foreground.hwnd) != self.own_hwnd);
+                let context = AutonomyContext {
+                    now,
+                    current_action: self.current_action,
+                    ui_open: self.ui_open(),
+                    dragging: self.dragging,
+                    can_walk: !self.perch_enabled && !self.ui_open() && !self.dragging,
+                    pointer,
+                    idle_seconds: self.idle_seconds,
+                    foreground,
+                    fullscreen: self.fullscreen_active,
+                };
+                self.autonomy.update(&context)
             };
-            self.autonomy.update(&context)
-        };
-        if let Some(action) = decision {
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_action(action, now);
+            if let Some(decision) = decision {
+                self.apply_decision(decision, now);
             }
-            self.current_action = action;
-            tracing::debug!("autonomy action={action}");
+            self.update_walk(&window, now, dt);
         }
     }
 }
@@ -530,10 +804,10 @@ impl ApplicationHandler for App {
         match pollster::block_on(Renderer::new(window.clone(), &model_path)) {
             Ok(mut renderer) => {
                 let action_env = std::env::var("RP_ACTION").ok();
-                let mut initial_action = 0;
+                let mut initial_action = ACTION_IDLE;
                 if let Some(value) = &action_env
                     && let Ok(id) = value.parse::<u32>()
-                    && id <= 4
+                    && id <= ACTION_WALK
                 {
                     renderer.set_action(id, 0.0);
                     initial_action = id;
@@ -546,14 +820,11 @@ impl ApplicationHandler for App {
                     renderer.set_pointer(Some(gaze));
                 }
 
-                if std::env::var_os("RP_MENU").is_some() {
-                    renderer.set_action_menu(true, None);
-                    self.menu_open = true;
-                }
-
                 let capture_dir = std::env::var_os("RP_CAPTURE_DIR").map(PathBuf::from);
-                let diagnostics =
-                    action_env.is_some() || capture_dir.is_some() || gaze_override.is_some();
+                let diagnostics = action_env.is_some()
+                    || capture_dir.is_some()
+                    || gaze_override.is_some()
+                    || std::env::var_os("RP_EXPRESSION").is_some();
                 let autonomy_enabled = match std::env::var("RP_AUTONOMY").as_deref() {
                     Ok("0") | Ok("off") => false,
                     Ok("1") | Ok("on") => true,
@@ -565,21 +836,45 @@ impl ApplicationHandler for App {
                 self.debug_context = std::env::var_os("RP_DEBUG_CONTEXT").is_some();
                 self.perch_enabled =
                     matches!(std::env::var("RP_PERCH").as_deref(), Ok("1") | Ok("on"));
+                self.exit_after = std::env::var("RP_EXIT_AFTER")
+                    .ok()
+                    .and_then(|value| value.parse::<f32>().ok());
                 self.free_position = window.outer_position().ok();
                 self.own_hwnd = platform::hwnd(&window);
                 self.current_action = initial_action;
+                self.manual_action = action_env.is_some();
                 self.gaze_override = gaze_override;
                 self.capture_dir = capture_dir;
+                self.speech_override = std::env::var("RP_SPEECH").ok();
+                self.expression_override = std::env::var_os("RP_EXPRESSION").is_some();
+                self.partner = Partner::new(0.0);
                 self.animation_started = Some(Instant::now());
                 self.next_capture_at = 1.2;
                 self.capture_index = 0;
                 self.last_context_poll = -1.0;
                 self.last_context_label = None;
+
+                // Diagnostics can open a panel without simulating a click.
+                if std::env::var_os("RP_MENU").is_some() {
+                    self.ui = UiMode::Menu {
+                        anchor: Vec2::new(420.0, 150.0),
+                        hover: None,
+                    };
+                } else if std::env::var_os("RP_SETTINGS").is_some() {
+                    self.ui = UiMode::Settings { hover: None };
+                } else if std::env::var_os("RP_CHAT").is_some()
+                    || std::env::var_os("RP_CHAT_TEXT").is_some()
+                {
+                    self.ui = UiMode::Chat;
+                    self.chat_text = std::env::var("RP_CHAT_TEXT").unwrap_or_default();
+                }
+
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 tracing::info!(
                     autonomy = self.autonomy.enabled(),
                     perch = self.perch_enabled,
+                    llm = self.partner.online(),
                     "desktop integration ready"
                 );
             }
@@ -612,27 +907,61 @@ impl ApplicationHandler for App {
                 if event.state != ElementState::Pressed || event.repeat {
                     return;
                 }
+                let now = self.elapsed().unwrap_or(0.0);
+                if matches!(event.logical_key, Key::Named(NamedKey::F12)) {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.request_screenshot(
+                            PathBuf::from("screenshots").join(format!("rustpartner_{stamp}.bmp")),
+                        );
+                    }
+                    return;
+                }
+
+                if matches!(self.ui, UiMode::Chat) {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => self.close_ui(now),
+                        Key::Named(NamedKey::Enter) => self.send_chat(now),
+                        Key::Named(NamedKey::Backspace) => {
+                            self.chat_text.pop();
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            self.append_chat_char(' ');
+                        }
+                        Key::Character(text)
+                            if !self.modifiers.control_key() && !self.modifiers.alt_key() =>
+                        {
+                            for c in text.chars() {
+                                self.append_chat_char(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
                 match &event.logical_key {
-                    Key::Named(NamedKey::F12) => {
-                        let stamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        if let Some(renderer) = &mut self.renderer {
-                            renderer.request_screenshot(
-                                PathBuf::from("screenshots")
-                                    .join(format!("rustpartner_{stamp}.bmp")),
-                            );
+                    Key::Named(NamedKey::Escape) => {
+                        if self.ui_open() {
+                            self.close_ui(now);
+                        } else {
+                            event_loop.exit();
                         }
                     }
-                    Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Character(text) if text.as_str().eq_ignore_ascii_case("p") => {
+                    Key::Named(NamedKey::Enter) if !self.ui_open() => {
+                        self.open_chat(now);
+                    }
+                    Key::Character(text)
+                        if !self.modifiers.control_key()
+                            && !self.modifiers.alt_key()
+                            && text.as_str().eq_ignore_ascii_case("p") =>
+                    {
                         // Ctrl+Alt+P is handled globally in `tick`; ignore the
                         // local event so the toggle does not fire twice.
-                        if !self.modifiers.control_key() && !self.modifiers.alt_key() {
-                            let now = self.elapsed().unwrap_or(0.0);
-                            self.toggle_perch(now);
-                        }
+                        self.toggle_perch(now);
                     }
                     _ => {}
                 }
@@ -640,31 +969,49 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer_client = Some((position.x, position.y));
                 let screen = self.screen_position(position);
-                if self.menu_open {
-                    self.menu_hover = menu_button_at(position.x, position.y);
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_action_menu(true, self.menu_hover);
-                    }
-                } else if self.gaze_override.is_none() {
-                    if let Some(window) = &self.window {
-                        let size = window.inner_size();
-                        if let Some(pointer) = normalized_pointer(
-                            position.x,
-                            position.y,
-                            size.width as f64,
-                            size.height as f64,
-                        ) {
-                            self.last_pointer = Some(pointer);
-                            if let Some(renderer) = &mut self.renderer {
-                                renderer.set_pointer(Some(pointer));
-                            }
+                let window_size = self
+                    .window
+                    .as_ref()
+                    .map(|window| window.inner_size())
+                    .unwrap_or_default();
+                if let UiMode::Menu { anchor, hover } = &mut self.ui {
+                    *hover = ui::menu_item_at(
+                        position.x as f32,
+                        position.y as f32,
+                        *anchor,
+                        window_size.width,
+                        window_size.height,
+                    );
+                }
+                if let UiMode::Settings { hover } = &mut self.ui {
+                    *hover = ui::settings_item_at(
+                        position.x as f32,
+                        position.y as f32,
+                        window_size.width,
+                        window_size.height,
+                    );
+                }
+                if self.ui_open() {
+                    self.last_cursor = Some(position);
+                    return;
+                }
+
+                if self.gaze_override.is_none() {
+                    if let Some(pointer) = normalized_pointer(
+                        position.x,
+                        position.y,
+                        window_size.width as f64,
+                        window_size.height as f64,
+                    ) {
+                        self.last_pointer = Some(pointer);
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_pointer(Some(pointer));
                         }
                     }
                 }
 
                 if self.pressed_on_character
                     && !self.dragging
-                    && !self.menu_open
                     && let Some((start_x, start_y)) = self.press_position
                 {
                     let dx = position.x - start_x;
@@ -678,25 +1025,25 @@ impl ApplicationHandler for App {
                         if self.perch_enabled {
                             self.disable_perch(false);
                         }
-                        if let Some(now) = self.elapsed() {
-                            self.autonomy.defer(now, 5.0);
-                        }
+                        let now = self.elapsed().unwrap_or(0.0);
+                        self.finish_walk(now);
+                        self.partner.drag_start(now);
+                        self.autonomy.defer(now, 5.0);
                         tracing::debug!("drag started");
                     }
                 }
 
                 if self.dragging
-                    && !self.menu_open
                     && let (Some(window), Some(current)) = (&self.window, screen)
                 {
                     let last = self.drag_screen.unwrap_or(current);
                     let dx = current.0 - last.0;
                     let dy = current.1 - last.1;
                     if dx != 0.0 || dy != 0.0 {
-                        if let Ok(position) = window.outer_position() {
-                            window.set_outer_position(winit::dpi::PhysicalPosition::new(
-                                position.x + dx as i32,
-                                position.y + dy as i32,
+                        if let Ok(current) = window.outer_position() {
+                            window.set_outer_position(PhysicalPosition::new(
+                                current.x + dx as i32,
+                                current.y + dy as i32,
                             ));
                         }
                         self.drag_screen = Some(current);
@@ -712,11 +1059,11 @@ impl ApplicationHandler for App {
                     self.press_screen = None;
                     self.drag_screen = None;
                 }
-                if self.menu_open {
-                    self.menu_hover = None;
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_action_menu(true, None);
-                    }
+                if let UiMode::Menu { hover, .. } = &mut self.ui {
+                    *hover = None;
+                }
+                if let UiMode::Settings { hover } = &mut self.ui {
+                    *hover = None;
                 }
                 if !platform::GLOBAL_CURSOR {
                     self.last_pointer = None;
@@ -725,66 +1072,32 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Focused(false) => {
+                // Typing into a hidden overlay would be confusing; keep the
+                // menu and settings open, but drop the chat input.
+                if matches!(self.ui, UiMode::Chat) {
+                    let now = self.elapsed().unwrap_or(0.0);
+                    self.close_ui(now);
+                }
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
                 let now = self.elapsed().unwrap_or(0.0);
+                if self.on_left_button(state == ElementState::Pressed, now) {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
                 if state == ElementState::Pressed {
-                    let Some(position) = self.cursor_position() else {
-                        return;
-                    };
-                    if self.menu_open {
-                        if let Some(index) = menu_button_at(position.0, position.1) {
-                            self.select_action(index as u32, now);
-                        } else {
-                            self.close_menu(now, true);
-                        }
-                        self.pressed_on_character = false;
-                        self.press_position = None;
-                        self.press_screen = None;
-                        self.drag_screen = None;
-                        self.dragging = false;
-                        self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
-                    } else if let Some(size) =
-                        self.window.as_ref().map(|window| window.inner_size())
-                        && in_character_area(
-                            position.0,
-                            position.1,
-                            size.width as f64,
-                            size.height as f64,
-                            self.perch_scale,
-                        )
-                    {
-                        self.pressed_on_character = true;
-                        self.press_position = Some(position);
-                        self.press_screen =
-                            self.screen_position(PhysicalPosition::new(position.0, position.1));
-                        self.drag_screen = None;
-                        self.dragging = false;
-                        self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
-                    }
-                } else {
-                    if self.pressed_on_character {
-                        if self.dragging {
-                            self.autonomy.defer(now, 4.0);
-                            // Remember the dragged spot as the free position so
-                            // toggling perch off later returns here.
-                            self.free_position = self
-                                .window
-                                .as_ref()
-                                .and_then(|window| window.outer_position().ok());
-                        } else {
-                            self.open_menu();
-                        }
-                    }
-                    self.pressed_on_character = false;
-                    self.press_position = None;
-                    self.press_screen = None;
-                    self.drag_screen = None;
-                    self.dragging = false;
-                    self.last_cursor = None;
+                    let now = self.elapsed().unwrap_or(0.0);
+                    self.on_right_button(now);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -826,6 +1139,12 @@ impl ApplicationHandler for App {
         if self.window.is_none() {
             return;
         }
+        if let (Some(limit), Some(now)) = (self.exit_after, self.elapsed())
+            && now >= limit
+        {
+            event_loop.exit();
+            return;
+        }
         self.tick();
         // 30 FPS is enough for gentle idle motion while avoiding an unthrottled GPU loop.
         if let Some(window) = &self.window {
@@ -834,5 +1153,156 @@ impl ApplicationHandler for App {
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
             Instant::now() + std::time::Duration::from_millis(33),
         ));
+    }
+}
+
+impl App {
+    fn append_chat_char(&mut self, c: char) {
+        if self.chat_text.chars().count() >= 180 {
+            return;
+        }
+        if c.is_ascii_graphic() || c == ' ' || c == '\u{2665}' {
+            self.chat_text.push(c);
+        }
+    }
+
+    /// Returns true when the user chose Quit from the context menu.
+    fn on_left_button(&mut self, pressed: bool, now: f32) -> bool {
+        let Some(position) = self.cursor_position() else {
+            return false;
+        };
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let size = window.inner_size();
+        let (width, height) = (size.width, size.height);
+
+        if pressed {
+            match self.ui {
+                UiMode::Menu { anchor, .. } => {
+                    if let Some(item) = ui::menu_item_at(
+                        position.0 as f32,
+                        position.1 as f32,
+                        anchor,
+                        width,
+                        height,
+                    ) {
+                        match item {
+                            ui::MenuItem::Chat => self.open_chat(now),
+                            ui::MenuItem::Settings => self.open_settings(now),
+                            ui::MenuItem::Quit => return true,
+                        }
+                    } else {
+                        self.close_ui(now);
+                    }
+                    self.pressed_on_character = false;
+                    self.press_position = None;
+                    self.press_screen = None;
+                    self.drag_screen = None;
+                    self.dragging = false;
+                    self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
+                }
+                UiMode::Settings { .. } => {
+                    if let Some(item) =
+                        ui::settings_item_at(position.0 as f32, position.1 as f32, width, height)
+                    {
+                        self.activate_setting(item, now);
+                    } else {
+                        self.close_ui(now);
+                    }
+                    self.pressed_on_character = false;
+                    self.press_position = None;
+                    self.press_screen = None;
+                    self.drag_screen = None;
+                    self.dragging = false;
+                    self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
+                }
+                UiMode::Chat => {
+                    let rect = ui::chat_rect(width, height);
+                    if rect.contains(position.0 as f32, position.1 as f32) {
+                        window.focus_window();
+                    } else {
+                        self.close_ui(now);
+                    }
+                    self.pressed_on_character = false;
+                    self.press_position = None;
+                    self.press_screen = None;
+                    self.drag_screen = None;
+                    self.dragging = false;
+                    self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
+                }
+                UiMode::None => {
+                    if in_character_area(
+                        position.0,
+                        position.1,
+                        width as f64,
+                        height as f64,
+                        self.perch_scale,
+                    ) {
+                        self.finish_walk(now);
+                        self.pressed_on_character = true;
+                        self.press_position = Some(position);
+                        self.press_screen =
+                            self.screen_position(PhysicalPosition::new(position.0, position.1));
+                        self.drag_screen = None;
+                        self.dragging = false;
+                        self.last_cursor = Some(PhysicalPosition::new(position.0, position.1));
+                    }
+                }
+            }
+        } else if self.pressed_on_character {
+            if self.dragging {
+                self.partner.drag_end(now);
+                self.autonomy.defer(now, 4.0);
+                // Remember the dragged spot as the free position so toggling
+                // perch off later returns here.
+                self.free_position = window.outer_position().ok();
+            } else {
+                let double_click = self.last_character_click.is_some_and(|(last, x, y)| {
+                    now - last < 0.38
+                        && (position.0 - x).abs() < 8.0
+                        && (position.1 - y).abs() < 8.0
+                });
+                if double_click {
+                    self.last_character_click = None;
+                    self.open_chat(now);
+                } else {
+                    self.last_character_click = Some((now, position.0, position.1));
+                    tracing::debug!("character petted");
+                    self.partner.pet(now);
+                    self.autonomy.defer(now, 3.0);
+                }
+            }
+            self.pressed_on_character = false;
+            self.press_position = None;
+            self.press_screen = None;
+            self.drag_screen = None;
+            self.dragging = false;
+            self.last_cursor = None;
+        }
+        false
+    }
+
+    fn on_right_button(&mut self, now: f32) {
+        if self.ui_open() {
+            self.close_ui(now);
+            return;
+        }
+        let Some(position) = self.cursor_position() else {
+            return;
+        };
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let size = window.inner_size();
+        if in_character_area(
+            position.0,
+            position.1,
+            size.width as f64,
+            size.height as f64,
+            self.perch_scale,
+        ) {
+            self.open_menu(Vec2::new(position.0 as f32, position.1 as f32), now);
+        }
     }
 }

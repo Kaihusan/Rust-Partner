@@ -7,9 +7,21 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 mod animation;
+mod expression;
+pub mod font;
 mod gltf_loader;
 mod retarget;
+pub mod ui;
+pub use animation::Expression;
 use gltf_loader::{AlphaMode, LoadedModel, TextureData, Vertex};
+
+use crate::i18n::Language;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraMode {
+    Full,
+    Face,
+}
 
 /// Outcome of attempting to render a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +56,23 @@ struct ModelUniform {
     emissive: [f32; 4],
     /// normal scale, occlusion strength, unused.
     params: [f32; 4],
+    /// Expression decal: layer a, layer b, blend, strength.
+    expression: [f32; 4],
+    /// Expression decal rectangle in face UV space: u0, v0, u1, v1.
+    decal_rect: [f32; 4],
 }
 
 const MAX_JOINTS: usize = 512;
+/// The face decal atlas has one 512×512 tile per expression, stacked
+/// vertically. The rectangle below is the face UV region covered by the
+/// decal; it is wide enough for the mouth, chin, and a little blush.
+const FACE_DECAL_RECT: [f32; 4] = [0.36, 0.36, 0.64, 0.66];
+/// Three-quarter presentation angle used while idle and during gestures.
+const BASE_YAW: f32 = 0.38;
+/// Turn the body toward the direction of travel. Quarter turns read as walking
+/// in profile instead of sideways sliding.
+const WALK_YAW_RIGHT: f32 = 1.57;
+const WALK_YAW_LEFT: f32 = -1.57;
 /// Render the scene at 2x and resolve it down to the overlay size. This keeps
 /// hair and cloth silhouettes smooth without relying on driver MSAA resolve,
 /// which is unstable on some transparent DirectComposition swapchains.
@@ -68,6 +94,7 @@ struct GpuPrimitive {
     emissive: [f32; 4],
     params: [f32; 4],
     alpha_mode: AlphaMode,
+    is_face: bool,
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -92,7 +119,6 @@ pub struct Renderer {
     ui_pipeline: wgpu::RenderPipeline,
     ui_text_pipeline: wgpu::RenderPipeline,
     ui_text_bind_group: wgpu::BindGroup,
-    ui_text_size: (u32, u32),
     ssaa_factor: u32,
     scene_view: wgpu::TextureView,
     scene_bind_group: wgpu::BindGroup,
@@ -118,8 +144,17 @@ pub struct Renderer {
     pointer_smooth: Vec2,
     opacity: f32,
     perch_scale: f32,
-    menu_open: bool,
-    menu_hover: Option<usize>,
+    expression: Expression,
+    expression_amount: f32,
+    expression_from: Option<(Expression, f32, f32)>,
+    camera: CameraMode,
+    facing: f32,
+    /// Smoothed body yaw. Idle uses the three-quarter presentation angle; while
+    /// walking the character turns toward the direction of travel so the walk
+    /// clip does not look like sideways sliding.
+    body_yaw: f32,
+    last_render_at: Option<f32>,
+    ui: ui::UiState,
     screenshot_path: Option<std::path::PathBuf>,
 }
 
@@ -348,6 +383,16 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -360,7 +405,7 @@ impl Renderer {
         const UI_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("action-menu-shader"),
+            label: Some("overlay-ui-shader"),
             source: wgpu::ShaderSource::Wgsl(r#"
                 struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32> };
                 @vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>) -> Out {
@@ -372,7 +417,7 @@ impl Renderer {
             "#.into()),
         });
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("action-menu-pipeline"),
+            label: Some("overlay-ui-pipeline"),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &ui_shader,
@@ -407,15 +452,15 @@ impl Renderer {
             cache: None,
         });
 
-        // The action menu labels are baked into a small RGBA atlas so the
-        // renderer does not need a full font stack just for five buttons.
-        let label_atlas =
-            image::load_from_memory(include_bytes!("../../assets/ui/menu_labels.png"))
-                .map_err(|err| anyhow::anyhow!("could not decode action menu labels: {err}"))?
-                .to_rgba8();
-        let (label_width, label_height) = label_atlas.dimensions();
+        // Runtime text is drawn from a baked Segoe UI atlas. Keeping the glyphs
+        // in one texture means every label (bubble, menu, chat) shares a single
+        // draw call and no platform font stack is needed.
+        let font_atlas = image::load_from_memory(include_bytes!("../../assets/ui/font_atlas.png"))
+            .map_err(|err| anyhow::anyhow!("could not decode font atlas: {err}"))?
+            .to_rgba8();
+        let (label_width, label_height) = font_atlas.dimensions();
         let label_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("action-menu-label-atlas"),
+            label: Some("ui-font-atlas"),
             size: wgpu::Extent3d {
                 width: label_width,
                 height: label_height,
@@ -435,7 +480,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &label_atlas,
+            &font_atlas,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * label_width),
@@ -449,7 +494,7 @@ impl Renderer {
         );
         let label_view = label_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let label_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("action-menu-label-sampler"),
+            label: Some("overlay-ui-label-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -458,7 +503,7 @@ impl Renderer {
             ..Default::default()
         });
         let ui_text_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("action-menu-label-layout"),
+            label: Some("overlay-ui-label-layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -479,7 +524,7 @@ impl Renderer {
             ],
         });
         let ui_text_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("action-menu-label-bind-group"),
+            label: Some("overlay-ui-label-bind-group"),
             layout: &ui_text_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -494,48 +539,52 @@ impl Renderer {
         });
         let ui_text_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("action-menu-label-pipeline-layout"),
+                label: Some("overlay-ui-label-pipeline-layout"),
                 bind_group_layouts: &[Some(&ui_text_layout)],
                 immediate_size: 0,
             });
-        const UI_TEXT_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
+        const UI_TEXT_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
         let ui_text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("action-menu-label-shader"),
+            label: Some("ui-text-shader"),
             source: wgpu::ShaderSource::Wgsl(
                 r#"
                 struct Out {
                     @builtin(position) position: vec4<f32>,
                     @location(0) uv: vec2<f32>,
+                    @location(1) color: vec4<f32>,
                 };
                 @vertex fn vs_main(
                     @location(0) position: vec3<f32>,
                     @location(1) uv: vec2<f32>,
+                    @location(2) color: vec4<f32>,
                 ) -> Out {
                     var out: Out;
                     out.position = vec4<f32>(position, 1.0);
                     out.uv = uv;
+                    out.color = color;
                     return out;
                 }
                 @group(0) @binding(0) var label_atlas: texture_2d<f32>;
                 @group(0) @binding(1) var label_sampler: sampler;
                 @fragment fn fs_main(in: Out) -> @location(0) vec4<f32> {
                     let c = textureSample(label_atlas, label_sampler, in.uv);
-                    return vec4<f32>(c.rgb * c.a, c.a);
+                    let alpha = c.a * in.color.a;
+                    return vec4<f32>(in.color.rgb * alpha, alpha);
                 }
                 "#
                 .into(),
             ),
         });
         let ui_text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("action-menu-label-pipeline"),
+            label: Some("overlay-ui-label-pipeline"),
             layout: Some(&ui_text_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &ui_text_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 20,
+                    array_stride: std::mem::size_of::<ui::TextVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &UI_TEXT_ATTRIBUTES,
                 })],
@@ -744,8 +793,27 @@ impl Renderer {
             contents: bytemuck::cast_slice(&skin_data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let primitives =
-            build_primitives(&device, &queue, &model, &skinned_model_layout, &skin_buffer)?;
+        let decal_atlas =
+            image::load_from_memory(include_bytes!("../../assets/ui/face_decals.png"))
+                .map_err(|err| anyhow::anyhow!("could not decode face decal atlas: {err}"))?
+                .to_rgba8();
+        let decal_view = upload_decal_texture(
+            &device,
+            &queue,
+            &TextureData {
+                width: decal_atlas.width(),
+                height: decal_atlas.height(),
+                rgba: decal_atlas.into_raw(),
+            },
+        );
+        let primitives = build_primitives(
+            &device,
+            &queue,
+            &model,
+            &skinned_model_layout,
+            &skin_buffer,
+            &decal_view,
+        )?;
         for primitive in &primitives {
             let uniform = ModelUniform {
                 model: (fit * initial_mesh_world).to_cols_array_2d(),
@@ -753,6 +821,12 @@ impl Renderer {
                 material: primitive.material,
                 emissive: primitive.emissive,
                 params: primitive.params,
+                expression: [0.0; 4],
+                decal_rect: if primitive.is_face {
+                    FACE_DECAL_RECT
+                } else {
+                    [0.0; 4]
+                },
             };
             queue.write_buffer(&primitive.model_buffer, 0, bytemuck::bytes_of(&uniform));
         }
@@ -770,7 +844,6 @@ impl Renderer {
             ui_pipeline,
             ui_text_pipeline,
             ui_text_bind_group,
-            ui_text_size: (label_width, label_height),
             ssaa_factor,
             scene_view,
             scene_bind_group,
@@ -796,8 +869,28 @@ impl Renderer {
             retarget,
             opacity: 1.0,
             perch_scale: 1.0,
-            menu_open: false,
-            menu_hover: None,
+            expression: std::env::var("RP_EXPRESSION")
+                .ok()
+                .and_then(|name| Expression::from_name(&name))
+                .unwrap_or_default(),
+            expression_amount: std::env::var("RP_EXPRESSION_AMOUNT")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(1.0)
+                .max(0.0),
+            expression_from: None,
+            camera: if std::env::var("RP_CAMERA").as_deref() == Ok("face") {
+                CameraMode::Face
+            } else {
+                CameraMode::Full
+            },
+            facing: 0.0,
+            body_yaw: BASE_YAW,
+            last_render_at: None,
+            ui: ui::UiState {
+                language: Language::from_env(),
+                ..Default::default()
+            },
             screenshot_path: None,
         })
     }
@@ -863,9 +956,100 @@ impl Renderer {
         self.action_started = start_time;
     }
 
-    pub fn set_action_menu(&mut self, open: bool, hover: Option<usize>) {
-        self.menu_open = open;
-        self.menu_hover = hover;
+    pub fn set_expression(&mut self, expression: Expression, amount: f32) {
+        let amount = amount.max(0.0);
+        if expression == self.expression && (amount - self.expression_amount).abs() < 1e-3 {
+            return;
+        }
+        self.expression_from = Some((self.expression, self.expression_amount, self.idle_time));
+        self.expression = expression;
+        self.expression_amount = amount;
+    }
+
+    /// Convert the current expression crossfade into decal atlas weights. A
+    /// neutral expression contributes no decal, so it does not dilute a
+    /// transition into a real expression.
+    fn decal_mix(expressions: &[(Expression, f32)]) -> [f32; 4] {
+        let (a, a_amount) = expressions
+            .first()
+            .copied()
+            .unwrap_or((Expression::Neutral, 0.0));
+        let (b, b_amount) = expressions
+            .get(1)
+            .copied()
+            .unwrap_or((Expression::Neutral, 0.0));
+        let a_weight = if a == Expression::Neutral {
+            0.0
+        } else {
+            a_amount.max(0.0)
+        };
+        let b_weight = if b == Expression::Neutral {
+            0.0
+        } else {
+            b_amount.max(0.0)
+        };
+        let total = a_weight + b_weight;
+        if total <= 1e-4 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let (layer_a, layer_b, blend) = if a_weight <= 1e-4 {
+            (b.decal_layer(), b.decal_layer(), 0.0)
+        } else if b_weight <= 1e-4 {
+            (a.decal_layer(), a.decal_layer(), 0.0)
+        } else {
+            (a.decal_layer(), b.decal_layer(), b_weight / total)
+        };
+        [layer_a, layer_b, blend, total.clamp(0.0, 1.0)]
+    }
+
+    fn expression_mix(&self) -> ([(Expression, f32); 2], usize) {
+        let mut mix = [(Expression::Neutral, 0.0), (Expression::Neutral, 0.0)];
+        let Some((from, from_amount, started)) = self.expression_from else {
+            mix[0] = (self.expression, self.expression_amount);
+            return (mix, 1);
+        };
+        let elapsed = (self.idle_time - started).max(0.0);
+        let raw = (elapsed / 0.28).clamp(0.0, 1.0);
+        let blend = raw * raw * (3.0 - 2.0 * raw);
+        if blend >= 1.0 || from == self.expression {
+            mix[0] = (self.expression, self.expression_amount);
+            return (mix, 1);
+        }
+        mix[0] = (from, from_amount * (1.0 - blend));
+        mix[1] = (self.expression, self.expression_amount * blend);
+        (mix, 2)
+    }
+
+    pub fn set_language(&mut self, language: Language) {
+        self.ui.language = language;
+    }
+
+    pub fn set_speech(&mut self, text: Option<String>, alpha: f32) {
+        self.ui.speech = text.map(|text| ui::SpeechState { text, alpha });
+    }
+
+    pub fn set_menu(&mut self, anchor: Option<Vec2>, hover: Option<ui::MenuItem>) {
+        self.ui.menu = anchor.map(|anchor| ui::MenuState { anchor, hover });
+    }
+
+    pub fn set_settings(&mut self, open: bool, hover: Option<ui::SettingsItem>) {
+        self.ui.settings = open.then_some(ui::SettingsState { hover });
+    }
+
+    pub fn set_chat(&mut self, text: Option<String>, caret: bool) {
+        self.ui.chat = text.map(|text| ui::ChatState { text, caret });
+    }
+
+    pub fn set_ui_status(&mut self, autonomy: bool, perch: bool, llm_online: bool) {
+        self.ui.autonomy = autonomy;
+        self.ui.perch = perch;
+        self.ui.llm_online = llm_online;
+    }
+
+    /// -1 faces left, 1 faces right, 0 is neutral. Used only for a subtle lean
+    /// and gaze bias while the character walks across the desktop.
+    pub fn set_facing(&mut self, direction: i32) {
+        self.facing = direction.signum() as f32;
     }
 
     /// Scale the character down while it perches on a window edge. The model is
@@ -874,85 +1058,32 @@ impl Renderer {
         self.perch_scale = if active { scale.clamp(0.2, 1.0) } else { 1.0 };
     }
 
-    fn draw_menu(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if !self.menu_open {
-            return;
-        }
-        let (w, h) = (self.config.width as f32, self.config.height as f32);
-        for i in 0..5 {
-            let x0 = 18.0 / w * 2.0 - 1.0;
-            let x1 = 208.0 / w * 2.0 - 1.0;
-            let top = 18.0 + i as f32 * 49.0;
-            let y0 = 1.0 - top / h * 2.0;
-            let y1 = 1.0 - (top + 43.0) / h * 2.0;
-            let (r, g, b) = if self.menu_hover == Some(i) {
-                (0.12, 0.48, 0.67)
-            } else {
-                (0.09, 0.12, 0.18)
-            };
-            let color = [r, g, b, 0.94];
-            let rect = [
-                [x0, y0, 0.0],
-                [x1, y0, 0.0],
-                [x0, y1, 0.0],
-                [x0, y1, 0.0],
-                [x1, y0, 0.0],
-                [x1, y1, 0.0],
-            ];
-            let verts: Vec<[f32; 7]> = rect
-                .iter()
-                .map(|p| [p[0], p[1], p[2], color[0], color[1], color[2], color[3]])
-                .collect();
+    fn draw_ui(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let mesh = ui::build(&self.ui, self.config.width, self.config.height);
+        if !mesh.color.is_empty() {
             let buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("action-menu-button"),
-                    contents: bytemuck::cast_slice(&verts),
+                    label: Some("ui-color-vertices"),
+                    contents: bytemuck::cast_slice(&mesh.color),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
             pass.set_pipeline(&self.ui_pipeline);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..6, 0..1);
+            pass.draw(0..mesh.color.len() as u32, 0..1);
         }
-
-        // Draw the baked labels on top of the button backgrounds. The atlas is
-        // one cell per row, matching the button rectangle exactly.
-        let atlas_height = self.ui_text_size.1 as f32;
-        if atlas_height > 0.0 {
-            let row_height = atlas_height / 5.0;
-            let mut verts: Vec<[f32; 5]> = Vec::with_capacity(30);
-            for i in 0..5 {
-                let x0 = 18.0 / w * 2.0 - 1.0;
-                let x1 = 208.0 / w * 2.0 - 1.0;
-                let top = 18.0 + i as f32 * 49.0;
-                let y0 = 1.0 - top / h * 2.0;
-                let y1 = 1.0 - (top + 43.0) / h * 2.0;
-                let v0 = i as f32 * row_height / atlas_height;
-                let v1 = (i as f32 + 1.0) * row_height / atlas_height;
-                let quad = [
-                    ([x0, y0, 0.0], [0.0, v0]),
-                    ([x1, y0, 0.0], [1.0, v0]),
-                    ([x0, y1, 0.0], [0.0, v1]),
-                    ([x0, y1, 0.0], [0.0, v1]),
-                    ([x1, y0, 0.0], [1.0, v0]),
-                    ([x1, y1, 0.0], [1.0, v1]),
-                ];
-                verts.extend(
-                    quad.into_iter()
-                        .map(|(p, uv)| [p[0], p[1], p[2], uv[0], uv[1]]),
-                );
-            }
+        if !mesh.text.is_empty() {
             let buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("action-menu-label-vertices"),
-                    contents: bytemuck::cast_slice(&verts),
+                    label: Some("ui-text-vertices"),
+                    contents: bytemuck::cast_slice(&mesh.text),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
             pass.set_pipeline(&self.ui_text_pipeline);
             pass.set_bind_group(0, &self.ui_text_bind_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..verts.len() as u32, 0..1);
+            pass.draw(0..mesh.text.len() as u32, 0..1);
         }
     }
 
@@ -971,13 +1102,18 @@ impl Renderer {
         // A real perspective projection is essential for a 3D desktop pet:
         // with a purely orthographic front view, forward/back leg swings have
         // zero screen-space motion and a walk looks like it is only bobbing.
+        let (fov, eye, target) = match self.camera {
+            CameraMode::Full => (24.0f32, Vec3::new(0.0, 0.08, 5.4), Vec3::new(0.0, 0.0, 0.0)),
+            // Diagnostic close-up used while tuning the facial rig.
+            CameraMode::Face => (
+                19.0,
+                Vec3::new(0.46, 0.64, 1.46),
+                Vec3::new(-0.057, 0.638, 0.157),
+            ),
+        };
         let proj =
-            glam::camera::rh::proj::directx::perspective(24.0f32.to_radians(), aspect, 0.1, 100.0);
-        let view = glam::camera::rh::view::look_at_mat4(
-            Vec3::new(0.0, 0.08, 5.4),
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::Y,
-        );
+            glam::camera::rh::proj::directx::perspective(fov.to_radians(), aspect, 0.1, 100.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
         proj * view
     }
 
@@ -1002,12 +1138,35 @@ impl Renderer {
 
         let action = Self::action_state(self.action, self.action_started, self.idle_time);
         let t = self.idle_time;
+        let dt = self
+            .last_render_at
+            .map(|last| (t - last).clamp(0.0, 0.2))
+            .unwrap_or(0.0);
+        self.last_render_at = Some(t);
+        let target_yaw = if self.facing > 0.5 {
+            WALK_YAW_RIGHT
+        } else if self.facing < -0.5 {
+            WALK_YAW_LEFT
+        } else {
+            BASE_YAW
+        };
+        // Turn at roughly 9 rad/s effective response; at 30 FPS the profile is
+        // reached in about a quarter of a second.
+        self.body_yaw += (target_yaw - self.body_yaw) * (1.0 - (-dt * 9.0).exp());
         let gaze_target = self.pointer.unwrap_or(Vec2::ZERO);
         self.pointer_smooth = self.pointer_smooth.lerp(gaze_target, 0.14);
-        let gaze = self.pointer_smooth;
-        let (sampled, mesh_world, mut bob) =
-            self.model_animation
-                .sample_current(t, action, gaze, self.retarget.as_ref());
+        let gaze = (self.pointer_smooth + Vec2::new(self.facing * 0.55, 0.0))
+            .clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
+        let (expression_mix, expression_count) = self.expression_mix();
+        let expressions = &expression_mix[..expression_count];
+        let decal = Self::decal_mix(expressions);
+        let (sampled, mesh_world, mut bob) = self.model_animation.sample_current(
+            t,
+            action,
+            gaze,
+            self.retarget.as_ref(),
+            expressions,
+        );
         let mut pose = sampled;
         let mut transition_done = false;
         if let Some((old_id, old_started)) = self.transition_from {
@@ -1023,6 +1182,7 @@ impl Renderer {
                     old_action,
                     gaze,
                     self.retarget.as_ref(),
+                    expressions,
                 );
                 for (dst, old) in pose.iter_mut().zip(old_pose) {
                     *dst = Mat4::from_cols(
@@ -1080,7 +1240,8 @@ impl Renderer {
                 * Mat4::from_scale(Vec3::splat(scale))
                 * Mat4::from_translation(bob)
                 * self.fit
-                * Mat4::from_rotation_y(0.38)
+                * Mat4::from_rotation_z(-self.facing * 0.035)
+                * Mat4::from_rotation_y(self.body_yaw)
                 * idle
                 * mesh_world;
             let uniform = ModelUniform {
@@ -1089,6 +1250,12 @@ impl Renderer {
                 material: prim.material,
                 emissive: prim.emissive,
                 params: prim.params,
+                expression: if prim.is_face { decal } else { [0.0; 4] },
+                decal_rect: if prim.is_face {
+                    FACE_DECAL_RECT
+                } else {
+                    [0.0; 4]
+                },
             };
             self.queue
                 .write_buffer(&prim.model_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1142,7 +1309,7 @@ impl Renderer {
                 pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..prim.index_count, 0, 0..1);
             }
-            self.draw_menu(&mut pass);
+            self.draw_ui(&mut pass);
         }
 
         {
@@ -1431,6 +1598,51 @@ fn upload_texture(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+/// Upload the expression decal atlas without mipmaps. Mipmaps would blend
+/// adjacent expression tiles at the atlas seam.
+fn upload_decal_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &TextureData,
+) -> wgpu::TextureView {
+    let width = data.width.max(1);
+    let height = data.height.max(1);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("face-decal-atlas"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 fn white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     upload_texture(
         device,
@@ -1463,6 +1675,7 @@ fn build_primitives(
     model: &LoadedModel,
     model_layout: &wgpu::BindGroupLayout,
     skin_buffer: &wgpu::Buffer,
+    decal_view: &wgpu::TextureView,
 ) -> anyhow::Result<Vec<GpuPrimitive>> {
     let mut result = Vec::new();
     for prim in &model.primitives {
@@ -1528,12 +1741,17 @@ fn build_primitives(
             flags as f32,
         ];
         let params = [prim.normal_scale, prim.occlusion_strength, 0.0, 0.0];
+        let is_face = prim.material_name.to_ascii_lowercase().contains("face");
+        let expression = [1.0, 1.0, 0.0, 0.0];
+        let decal_rect = if is_face { FACE_DECAL_RECT } else { [0.0; 4] };
         let uniform = ModelUniform {
             model: (model.fit_matrix() * prim.transform).to_cols_array_2d(),
             base_color: prim.base_color_factor,
             material,
             emissive,
             params,
+            expression,
+            decal_rect,
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("primitive-uniform"),
@@ -1573,6 +1791,10 @@ fn build_primitives(
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&emissive_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(decal_view),
+                },
             ],
         });
 
@@ -1587,6 +1809,7 @@ fn build_primitives(
             emissive,
             params,
             alpha_mode: prim.alpha_mode,
+            is_face,
         });
     }
     result.sort_by_key(|primitive| primitive.alpha_mode == AlphaMode::Blend);

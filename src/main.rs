@@ -1,5 +1,7 @@
 mod app;
 mod autonomy;
+mod i18n;
+mod partner;
 mod perch;
 mod platform;
 mod render;

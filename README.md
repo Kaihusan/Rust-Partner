@@ -2,16 +2,18 @@
 
 Aplikasi desktop **karakter virtual** (3D & 2D) yang melayang di atas layar seperti
 desktop pet, dibangun dengan **Rust**. Karakter 3D dirender dari model hasil export
-Blender (glTF/GLB), dengan rencana dukungan AI chat dan suara.
+Blender (glTF/GLB), dengan partner brain lokal, LLM opsional, dan rencana dukungan
+suara.
 
-> Status: **Milestone 6 (kualitas visual & animasi) selesai** — overlay transparan,
+> Status: **Milestone 7 (partner otonom & ekspresi) selesai** — overlay transparan,
 > model Aemeath HQ dengan material PBR (normal/metallic-roughness/occlusion),
 > supersampling 2×, animasi idle + **clip eksternal hasil retargeting** (wave,
-> dance, walk) dengan fallback prosedural, menu aksi, kepala mengikuti kursor
-> **di seluruh desktop**, area transparan click-through, click-vs-drag, otonomi
-> rule-based, overlay otomatis tersembunyi saat fullscreen, dan karakter bisa
-> **hinggap di atas window aktif** dengan skala otomatis. Settings, AI, dan voice
-> masih menyusul.
+> dance, walk) dengan fallback prosedural, **ekspresi wajah berbasis bone + decal**
+> (senyum, kaget, sedih, marah, sayang, berpikir), **partner brain lokal** dengan
+> mood/affection/ingatan nama dan **LLM opsional** (OpenAI-compatible), chat
+> bilingual, UI pengaturan, otonomi yang bisa **berjalan keliling layar**, kepala
+> mengikuti kursor **di seluruh desktop**, click-through, window-perch, dan overlay
+> otomatis tersembunyi saat fullscreen. Voice masih menyusul.
 
 ## Fitur yang direncanakan
 
@@ -20,17 +22,20 @@ Blender (glTF/GLB), dengan rencana dukungan AI chat dan suara.
       normal, metallic-roughness, occlusion, dan emissive
 - [x] Animasi skinned: idle, wave, dance, look-around, walk
 - [x] Retargeting runtime clip eksternal (UAL, Vuena) ke skeleton karakter
+- [x] Ekspresi wajah: senyum, kaget, sedih, marah, sayang, berpikir + micro-motion
 - [x] Supersampling 2× + tone mapping untuk tepi dan pencahayaan lebih halus
 - [x] Kepala mengikuti posisi kursor di seluruh desktop (global head tracking)
-- [x] Menu aksi saat karakter diklik + drag window
+- [x] Interaksi partner: klik = pet, double-click = chat, klik kanan = menu
+- [x] Panel pengaturan: bahasa, otonomi, window-perch, status AI
+- [x] Partner brain lokal: mood, affection, ingatan nama, obrolan kontekstual
+- [x] LLM opsional lewat endpoint OpenAI-compatible (aktif jika API key di-set)
 - [x] Click-through: area transparan meneruskan klik ke app di belakang
-- [x] Otonomi rule-based: gesture otomatis, greeting, reaksi kursor & foreground
+- [x] Otonomi rule-based: gesture, jalan keliling layar, greeting, reaksi kursor
 - [x] Overlay tersembunyi otomatis saat app fullscreen aktif
 - [x] Window-perch: karakter berdiri di atas window aktif, mengikuti posisi window,
       dengan skala otomatis agar muat
 - [ ] Karakter 2D (sprite sheet)
-- [ ] Jendela settings (ukuran, opacity, on/off, click-through, hotkey)
-- [ ] AI chat (provider-agnostik: OpenAI-compatible / Claude / Ollama / custom)
+- [ ] Persistensi pengaturan antar restart
 - [ ] Suara via cloud (mic → STT → AI → TTS)
 
 ## Prasyarat
@@ -56,34 +61,84 @@ cargo run --release
 
 ## Kontrol
 
-- **Klik karakter** — buka menu aksi: Idle, Wave, Dance, Look around, Walk.
-  Saat karakter sedang hinggap, klik akan mengembalikannya ke posisi bebas dulu
-  agar menu terlihat.
+- **Klik karakter** — elus (pet). Karakter bereaksi dengan ekspresi sayang dan
+  dialog kecil; klik berulang menaikkan affection.
+- **Double-click karakter** — buka chat. Ketik pesan, **Enter** untuk kirim,
+  **Esc** untuk menutup.
+- **Klik kanan karakter** — buka menu konteks: Ngobrol, Pengaturan, Keluar.
+  Saat karakter sedang hinggap, membuka UI akan mengembalikannya ke posisi bebas
+  dulu agar panel terlihat.
 - **Drag karakter** — tahan dan geser >5 px untuk pindahkan window overlay.
-  Drag otomatis mematikan window-perch.
+  Drag otomatis mematikan window-perch dan menghentikan jalan otomatis.
 - **P** — toggle window-perch saat window karakter sedang fokus.
 - **Ctrl+Alt+P** — toggle window-perch dari app mana pun (global hotkey).
-- **Esc** — keluar dari aplikasi.
+- **Esc** — tutup panel/chat yang terbuka; jika tidak ada UI, keluar dari aplikasi.
+- **Enter** — buka chat saat tidak ada UI; kirim pesan saat chat terbuka.
 - **Gerakkan kursor** — kepala dan badan atas mengikuti arah kursor di mana pun
   di desktop (global head tracking via Win32 `GetCursorPos`).
 - **Area transparan** — klik meneruskan ke app di belakang (click-through).
 - **F12** — simpan screenshot surface ke `screenshots/` (BMP, latar gelap).
 
+## Wajah & ekspresi
+
+Rig Aemeath tidak punya morph target/blendshape, tetapi memiliki 20 bone wajah di
+bawah `Bip001Head`. Ekspresi karena itu dibangun dari dua lapis:
+
+- **Pose bone wajah** untuk senyum, kaget, sedih, marah, sayang, dan berpikir,
+  ditambah micro-motion halus agar wajah tidak terasa beku.
+- **Decal atlas** (`assets/ui/face_decals.png`) yang diproyeksikan ke area mulut
+  dan dagu di UV wajah, lalu di-blend sesuai bobot ekspresi. Transisi memakai
+  crossfade 0,28 s; ekspresi netral tidak mengencerkan decal ekspresi lain.
+
+Tidak ada blink karena kelopak mata tidak memiliki bone terpisah; variasi ekspresi
+idle berkala (tersenyum, berpikir, sayang) yang membuat wajah terasa hidup. Mood
+partner (senang, sedih, marah, sayang, penasaran) memilih ekspresi secara otomatis,
+jadi tidak ada tombol animasi manual.
+
 ## Otonomi
 
 Karakter bergerak sendiri secara alami tanpa LLM:
 
-- **Gesture otomatis** — wave, dance, atau look-around dipilih acak setiap 12–26 s
+- **Gesture otomatis** — wave, dance, atau look-around dipilih acak setiap 14–30 s
   (atau 2–4 s dengan `RP_AUTONOMY_FAST`). Setiap gesture berdurasi tetap lalu
   kembali ke idle.
+- **Jalan keliling layar** — sesekali (25% dari decision) karakter berjalan
+  3,5–6,5 s sambil window overlay bergeser horizontal. Arah dipilih ke sisi yang
+  masih lapang, kecepatan ~95 px/s, dan posisi dijepit ke batas monitor aktif.
+  Karakter menoleh ke arah jalan. Jalan berhenti di tepi layar, saat UI dibuka,
+  saat drag, atau saat window-perch aktif.
+- **Ekspresi idle** — wajah berganti halus setiap 9–21 s agar tidak kaku.
+- **Obrolan proaktif** — partner kadang menyapa atau berkomentar berdasarkan jam,
+  app yang sedang aktif, dan affection; interval 52–110 s.
 - **Greeting** — melambaikan tangan saat user kembali setelah idle 2+ menit.
 - **Reaksi kursor** — jika kursor diam dekat karakter >1.2 s, karakter bereaksi
   (wave atau look-around), dengan cooldown 28 s.
 - **App switch glance** — 30% chance menoleh saat foreground app berubah.
-- **Pause otomatis** — otonomi berhenti saat menu terbuka, dragging, atau
-  fullscreen aktif.
+- **Pause otomatis** — otonomi berhenti saat UI terbuka, dragging, atau fullscreen.
 - **Overlay hide** — overlay otomatis tersembunyi saat app lain fullscreen
   (opt-out: `RP_NO_HIDE_FULLSCREEN=1`).
+
+## Partner & AI
+
+Partner brain berjalan lokal dan offline: mood dan affection berevolusi dari
+interaksi, nama user diingat, dan balasan disusun dari aturan bahasa Indonesia/
+Inggris. Ini membuat karakter tetap responsif tanpa API key.
+
+LLM bebas-form aktif otomatis jika salah satu API key tersedia:
+
+```powershell
+$env:RP_LLM_KEY = "sk-..."
+# opsional:
+$env:RP_LLM_URL = "https://api.openai.com/v1/chat/completions"
+$env:RP_LLM_MODEL = "gpt-4o-mini"
+cargo run --release
+```
+
+Request berjalan di thread terpisah sehingga UI tetap 30 FPS. Jika koneksi gagal,
+partner kembali ke balasan lokal. Hanya teks chat (dan nama yang kamu sebutkan)
+yang dikirim ke endpoint; tidak ada screenshot atau data desktop. Endpoint harus
+kompatibel dengan format chat completions OpenAI (`choices[0].message.content`).
+Panel pengaturan menampilkan **AI online/offline** sesuai ada tidaknya key.
 
 ## Window perch
 
@@ -114,12 +169,24 @@ Variabel lingkungan untuk konfigurasi dan diagnostik:
 | `RP_ANIMATIONS` | Direktori library animasi eksternal (default `assets/animations` di samping model). |
 | `RP_NO_RETARGET` | `1` untuk mematikan retargeting dan memakai gesture prosedural (untuk perbandingan). |
 | `RP_GAZE` | Override arah pandang, format `x,y` (contoh `1,0` menoleh ke kanan). Menonaktifkan otonomi secara default. |
-| `RP_MENU` | Buka menu aksi saat start (untuk diagnostik tampilan). |
+| `RP_EXPRESSION` | Paksa ekspresi: `neutral`, `smile`, `surprise`, `sad`, `angry`, `affection`, `thinking`. Untuk diagnostik. |
+| `RP_EXPRESSION_AMOUNT` | Kekuatan ekspresi `0..1` (default `1`). |
+| `RP_SPEECH` | Tampilkan teks speech bubble tertentu saat start. |
+| `RP_CAMERA` | `face` untuk kamera close-up wajah (diagnostik ekspresi). |
+| `RP_LANG` | `en` untuk mulai dalam bahasa Inggris; default Indonesia. |
+| `RP_MENU` | Buka menu konteks saat start (diagnostik tampilan). |
+| `RP_SETTINGS` | Buka panel pengaturan saat start. |
+| `RP_CHAT` / `RP_CHAT_TEXT` | Buka chat saat start, opsional dengan teks awal. |
 | `RP_AUTONOMY` | `1`/`on` paksa aktif, `0`/`off` paksa mati. Default: aktif kecuali ada variabel diagnostik. |
-| `RP_AUTONOMY_FAST` | Interval pendek (2–4 s) untuk testing otonomi. |
+| `RP_AUTONOMY_FAST` | Interval pendek (2–4 s) untuk testing otonomi dan jalan. |
+| `RP_EXIT_AFTER` | Keluar otomatis setelah N detik (diagnostik/capture). |
 | `RP_NO_HIDE_FULLSCREEN` | Jangan sembunyikan overlay saat fullscreen. |
 | `RP_PERCH` | `1`/`on` untuk mengaktifkan window-perch saat start. |
 | `RP_DEBUG_CONTEXT` | Log foreground window info setiap berubah. |
+| `RP_LLM_KEY` / `OPENAI_API_KEY` | API key untuk mengaktifkan LLM opsional. |
+| `RP_LLM_URL` | Endpoint chat completions (default OpenAI). |
+| `RP_LLM_MODEL` | Nama model (default `gpt-4o-mini`). |
+| `RP_TZ_OFFSET` | Offset zona waktu untuk sapaan berbasis jam (default `7`). |
 
 ## Aset & animasi
 
@@ -153,25 +220,42 @@ Gerakan yang tetap prosedural:
 - **Wave/Dance/Walk fallback** — gesture lama tetap tersedia lewat
   `RP_NO_RETARGET=1` atau saat library eksternal tidak termuat.
 
-Tidak ada root motion, sehingga karakter berjalan di tempat.
-`assets/models/aemeath.glb` adalah model sumber statis.
+Clip walk tidak memiliki root motion; saat otonomi memutuskan berjalan, aplikasi
+yang menggeser window overlay dan karakter memutar badan ke arah gerak. Model
+`assets/models/aemeath.glb` adalah sumber statis.
+
+Aset UI tambahan:
+
+| Aset | Isi |
+|------|-----|
+| `assets/ui/face_decals.png` | Atlas 7 ekspresi (neutral, smile, surprise, sad, angry, affection, thinking), tile 512×512. |
+| `assets/ui/decal_*.png` | Tile sumber per ekspresi untuk tuning. |
+| `assets/ui/font_atlas.png` | Atlas glyph Segoe UI untuk semua teks UI (ASCII + heart). |
+
+Tidak ada tombol aksi/animasi di layar. Ekspresi dan gerakan dipilih oleh partner
+brain dan scheduler otonomi.
 
 ## Struktur proyek
 
 ```
 src/
 ├── main.rs          # entry point, RP_LOG, module declarations
-├── app.rs           # state + ApplicationHandler: menu, drag, perch, tick, autonomy wiring
+├── app.rs           # state + ApplicationHandler: interaksi, chat, drag, perch, jalan, autonomy
+├── partner.rs       # partner brain: mood, affection, balasan lokal, LLM async + tests
+├── i18n.rs          # helper bahasa Indonesia/Inggris
 ├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
-├── autonomy.rs      # rule-based behavior scheduler + unit tests
-├── perch.rs         # perhitungan posisi & skala window-perch + unit tests
+├── autonomy.rs      # rule-based behavior scheduler + walk decisions + tests
+├── perch.rs         # perhitungan posisi & skala window-perch + tests
 └── render/
-    ├── mod.rs           # Renderer wgpu: surface, SSAA, pipeline PBR, menu, gaze, screenshot
+    ├── mod.rs           # Renderer wgpu: surface, SSAA, pipeline PBR, UI, ekspresi, screenshot
     ├── gltf_loader.rs   # Loader GLB, skinning, material, sampling clip, gesture prosedural
     ├── retarget.rs      # Retargeting clip eksternal ke skeleton target
-    ├── animation.rs     # Action/ActionState
-    ├── shader.wgsl      # PBR, normal mapping, alpha, tone mapping
-    └── blit.wgsl        # Fullscreen blit SSAA + komposit menu
+    ├── expression.rs    # Pose bone wajah + micro-motion + tests
+    ├── animation.rs     # Action/ActionState, Expression, layer decal
+    ├── ui.rs            # immediate-mode UI: speech, menu, settings, chat + tests
+    ├── font.rs          # Metrik glyph atlas runtime
+    ├── shader.wgsl      # PBR, normal mapping, alpha, face decal, tone mapping
+    └── blit.wgsl        # Fullscreen blit SSAA + komposit UI
 ```
 
 ## Catatan teknis (transparansi Windows)
@@ -195,6 +279,28 @@ Agar window benar-benar tembus pandang di Windows:
   (blue ≈ 0) direkonstruksi di shader.
 - Texture base-color/emissive di-upload sebagai sRGB; normal/metallic-roughness/
   occlusion sebagai linear, dengan mipmap.
+
+### Ekspresi wajah
+
+- Pose ekspresi diterapkan sebagai rotasi tambahan pada 20 bone wajah setelah
+  sampling clip dan gaze, sehingga tetap kompatibel dengan retargeting dan model
+  lain yang memakai nama bone Bip001 serupa.
+- Decal ekspresi diproyeksikan memakai UV asli mesh wajah pada rect
+  `[0.36, 0.36, 0.64, 0.66]`; hanya primitive dengan material bernama `Face` yang
+  menerima decal.
+- Atlas decal sengaja di-upload tanpa mipmap. Mipmap akan mencampur tile ekspresi
+  yang bersebelahan di atlas dan menimbulkan bocor warna di tepi mulut.
+- Crossfade bobot ekspresi dipakai untuk pose bone dan decal; ekspresi netral
+  berbobot nol agar transisi ke ekspresi nyata tidak memudar.
+
+### UI runtime
+
+- UI digambar sebagai mesh warna + mesh glyph dari atlas font, dikomposit setelah
+  scene 3D pada target SSAA yang sama.
+- Bubble/menu/settings/chat memakai layout piksel overlay, sehingga tetap tajam
+  dan konsisten saat window di-resize.
+- Chat input satu baris menampilkan bagian akhir teks jika melebihi lebar bar
+  (scrolling ala text field), dengan caret berkedip.
 
 ### Window perch
 

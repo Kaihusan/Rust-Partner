@@ -3,8 +3,8 @@
 //!
 //! The scheduler only starts gestures while the character is idle. A gesture
 //! has a fixed duration and then returns to idle, so an autonomous wave cannot
-//! loop forever. User-selected actions always win: autonomy waits until the
-//! character is idle again.
+//! loop forever. Walking is a special decision because the app moves the
+//! overlay window while the walk clip plays in place.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,12 +16,25 @@ pub const ACTION_IDLE: u32 = 0;
 pub const ACTION_WAVE: u32 = 1;
 pub const ACTION_DANCE: u32 = 2;
 pub const ACTION_LOOK: u32 = 3;
+pub const ACTION_WALK: u32 = 4;
+
+pub enum Decision {
+    /// Play a one-shot gesture (wave, dance, look around).
+    Action(u32),
+    /// Walk in place for a while; the caller moves the overlay window.
+    Walk { duration: f32 },
+    /// The current gesture finished.
+    Idle,
+}
 
 pub struct Context<'a> {
     pub now: f32,
     pub current_action: u32,
-    pub menu_open: bool,
+    /// Chat, settings, or context menu is open.
+    pub ui_open: bool,
     pub dragging: bool,
+    /// False while perched on a window or when the user disabled autonomy.
+    pub can_walk: bool,
     pub pointer: Option<Vec2>,
     pub idle_seconds: Option<f64>,
     pub foreground: Option<&'a ForegroundWindow>,
@@ -50,7 +63,7 @@ pub struct Autonomy {
 impl Autonomy {
     pub fn new(enabled: bool, fast: bool) -> Self {
         let mut rng = Rng::new();
-        let next_decision = if fast { 1.2 } else { rng.range(8.0, 16.0) };
+        let next_decision = if fast { 1.2 } else { rng.range(9.0, 18.0) };
         Self {
             enabled,
             fast,
@@ -71,29 +84,25 @@ impl Autonomy {
         self.enabled
     }
 
-    /// Called when the user picks an action from the menu. Autonomy stops
-    /// immediately and waits before making its next suggestion.
-    pub fn user_action(&mut self, now: f32) {
-        self.acting = None;
-        self.foreground_react_at = None;
-        self.cursor_near_since = None;
-        self.next_decision = now + 15.0;
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.acting = None;
+        }
     }
 
-    /// Push the next autonomous decision back, e.g. after dragging the window.
+    /// Push the next autonomous decision back, e.g. after dragging or chatting.
     pub fn defer(&mut self, now: f32, seconds: f32) {
         self.next_decision = self.next_decision.max(now + seconds);
         self.foreground_react_at = None;
         self.cursor_near_since = None;
     }
 
-    /// Returns an action id to play, `Some(0)` when an autonomous gesture has
-    /// finished, or `None` when nothing should change.
-    pub fn update(&mut self, ctx: &Context<'_>) -> Option<u32> {
+    pub fn update(&mut self, ctx: &Context<'_>) -> Option<Decision> {
         if !self.enabled {
             return None;
         }
-        if ctx.menu_open || ctx.dragging || ctx.fullscreen {
+        if ctx.ui_open || ctx.dragging || ctx.fullscreen {
             self.foreground_react_at = None;
             return None;
         }
@@ -102,21 +111,19 @@ impl Autonomy {
             if ctx.now >= acting.until {
                 self.acting = None;
                 self.next_decision = ctx.now + self.interval();
-                return Some(ACTION_IDLE);
+                return Some(Decision::Idle);
             }
             return None;
         }
 
-        // Greet the user when they come back after a real break. This is
-        // checked even when another action is selected, but only fires while
-        // the character is idle.
+        // Greet the user when they come back after a real break.
         if let Some(idle) = ctx.idle_seconds {
             let idle = idle as f32;
             if self.was_system_idle && idle < 2.0 {
                 self.was_system_idle = false;
                 if ctx.current_action == ACTION_IDLE && ctx.now - self.last_greeting > 45.0 {
                     self.last_greeting = ctx.now;
-                    return self.start(ACTION_WAVE, ctx.now);
+                    return self.start_action(ACTION_WAVE, ctx.now);
                 }
             }
             self.was_system_idle = idle >= 120.0;
@@ -140,7 +147,7 @@ impl Autonomy {
                     } else {
                         ACTION_LOOK
                     };
-                    return self.start(action, ctx.now);
+                    return self.start_action(action, ctx.now);
                 }
             } else {
                 self.cursor_near_since = None;
@@ -163,44 +170,52 @@ impl Autonomy {
         if let Some(at) = self.foreground_react_at {
             if ctx.now >= at {
                 self.foreground_react_at = None;
-                return self.start(ACTION_LOOK, ctx.now);
+                return self.start_action(ACTION_LOOK, ctx.now);
             }
         }
 
         if ctx.now >= self.next_decision {
             let roll = self.rng.range(0.0, 1.0);
-            let action = if roll < 0.5 {
+            if ctx.can_walk && roll >= 0.75 {
+                let duration = self.rng.range(3.5, 6.5);
+                self.acting = Some(Acting {
+                    until: ctx.now + duration,
+                });
+                self.cursor_near_since = None;
+                return Some(Decision::Walk { duration });
+            }
+            let action = if roll < 0.45 {
                 ACTION_LOOK
-            } else if roll < 0.82 {
+            } else if roll < 0.72 {
                 ACTION_WAVE
             } else {
                 ACTION_DANCE
             };
-            return self.start(action, ctx.now);
+            return self.start_action(action, ctx.now);
         }
 
         None
     }
 
-    fn start(&mut self, action: u32, now: f32) -> Option<u32> {
+    fn start_action(&mut self, action: u32, now: f32) -> Option<Decision> {
         let duration = match action {
             ACTION_WAVE => 3.2,
             ACTION_DANCE => 6.0,
             ACTION_LOOK => 4.2,
-            _ => return Some(ACTION_IDLE),
+            _ => return Some(Decision::Idle),
         };
         self.acting = Some(Acting {
             until: now + duration,
         });
         self.cursor_near_since = None;
-        Some(action)
+        Some(Decision::Action(action))
     }
 
     fn interval(&mut self) -> f32 {
         if self.fast {
             self.rng.range(2.0, 4.0)
         } else {
-            self.rng.range(12.0, 26.0)
+            self.rng.range(14.0, 30.0)
         }
     }
 }
@@ -243,8 +258,9 @@ mod tests {
         Context {
             now,
             current_action: ACTION_IDLE,
-            menu_open: false,
+            ui_open: false,
             dragging: false,
+            can_walk: false,
             pointer: Some(Vec2::new(1.0, 1.0)),
             idle_seconds: Some(0.0),
             foreground: None,
@@ -255,26 +271,26 @@ mod tests {
     #[test]
     fn disabled_does_nothing() {
         let mut autonomy = Autonomy::new(false, true);
-        assert_eq!(autonomy.update(&context(100.0)), None);
+        assert!(autonomy.update(&context(100.0)).is_none());
     }
 
     #[test]
     fn menu_and_drag_pause_decisions() {
         let mut autonomy = Autonomy::new(true, true);
         let mut ctx = context(100.0);
-        ctx.menu_open = true;
-        assert_eq!(autonomy.update(&ctx), None);
-        ctx.menu_open = false;
+        ctx.ui_open = true;
+        assert!(autonomy.update(&ctx).is_none());
+        ctx.ui_open = false;
         ctx.dragging = true;
-        assert_eq!(autonomy.update(&ctx), None);
+        assert!(autonomy.update(&ctx).is_none());
     }
 
     #[test]
-    fn user_action_is_not_overridden() {
+    fn selected_action_is_not_overridden() {
         let mut autonomy = Autonomy::new(true, true);
         let mut ctx = context(100.0);
         ctx.current_action = ACTION_DANCE;
-        assert_eq!(autonomy.update(&ctx), None);
+        assert!(autonomy.update(&ctx).is_none());
     }
 
     #[test]
@@ -283,15 +299,28 @@ mod tests {
         let started = autonomy
             .update(&context(2.0))
             .expect("a scheduled gesture should start");
-        assert_ne!(started, ACTION_IDLE);
+        let action = match started {
+            Decision::Action(action) => action,
+            _ => panic!("expected an action"),
+        };
+        assert_ne!(action, ACTION_IDLE);
 
         let mut ctx = context(3.0);
-        ctx.current_action = started;
-        assert_eq!(autonomy.update(&ctx), None);
+        ctx.current_action = action;
+        assert!(autonomy.update(&ctx).is_none());
 
         let mut ctx = context(30.0);
-        ctx.current_action = started;
-        assert_eq!(autonomy.update(&ctx), Some(ACTION_IDLE));
+        ctx.current_action = action;
+        assert!(matches!(autonomy.update(&ctx), Some(Decision::Idle)));
+    }
+
+    #[test]
+    fn walking_requires_permission() {
+        let mut autonomy = Autonomy::new(true, true);
+        let mut ctx = context(2.0);
+        ctx.can_walk = false;
+        let decision = autonomy.update(&ctx);
+        assert!(!matches!(decision, Some(Decision::Walk { .. })));
     }
 
     #[test]
@@ -299,10 +328,13 @@ mod tests {
         let mut autonomy = Autonomy::new(true, true);
         let mut ctx = context(0.5);
         ctx.idle_seconds = Some(200.0);
-        assert_eq!(autonomy.update(&ctx), None);
+        assert!(autonomy.update(&ctx).is_none());
 
         let mut ctx = context(1.0);
         ctx.idle_seconds = Some(0.2);
-        assert_eq!(autonomy.update(&ctx), Some(ACTION_WAVE));
+        assert!(matches!(
+            autonomy.update(&ctx),
+            Some(Decision::Action(ACTION_WAVE))
+        ));
     }
 }

@@ -19,6 +19,10 @@ struct ModelData {
     emissive: vec4<f32>,
     /// normal scale, occlusion strength, unused.
     params: vec4<f32>,
+    /// Expression decal: layer a, layer b, blend, strength.
+    expression: vec4<f32>,
+    /// Expression decal rectangle in face UV space: u0, v0, u1, v1.
+    decal_rect: vec4<f32>,
 };
 
 @group(1) @binding(0) var<uniform> model_data: ModelData;
@@ -28,6 +32,21 @@ struct ModelData {
 @group(1) @binding(4) var mr_tex: texture_2d<f32>;
 @group(1) @binding(5) var occlusion_tex: texture_2d<f32>;
 @group(1) @binding(6) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(7) var decal_tex: texture_2d<f32>;
+
+const DECAL_LAYERS: f32 = 7.0;
+
+fn sample_decal(layer: f32, local: vec2<f32>) -> vec4<f32> {
+    // The decal atlas is a vertical stack of square tiles. Clamp the local
+    // coordinate so bilinear filtering never pulls in a neighbouring tile.
+    let v = (layer + clamp(local.y, 0.0, 1.0)) / DECAL_LAYERS;
+    return textureSampleLevel(
+        decal_tex,
+        tex_sampler,
+        vec2<f32>(clamp(local.x, 0.0, 1.0), v),
+        0.0,
+    );
+}
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -89,7 +108,22 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let base_sample = textureSample(base_tex, tex_sampler, in.uv);
+    var base_sample = textureSample(base_tex, tex_sampler, in.uv);
+    let decal_strength = model_data.expression.w;
+    if decal_strength > 0.0001 {
+        let rect = model_data.decal_rect;
+        let local = (in.uv - rect.xy) / max(rect.zw - rect.xy, vec2<f32>(1e-5));
+        if all(local >= vec2<f32>(0.0)) && all(local <= vec2<f32>(1.0)) {
+            let a = sample_decal(model_data.expression.x, local);
+            let b = sample_decal(model_data.expression.y, local);
+            let decal = mix(a, b, clamp(model_data.expression.z, 0.0, 1.0));
+            let weight = clamp(decal.a * decal_strength, 0.0, 1.0);
+            base_sample = vec4<f32>(
+                mix(base_sample.rgb, decal.rgb, weight),
+                base_sample.a
+            );
+        }
+    }
     let albedo = base_sample * model_data.base_color;
     let flags = u32(model_data.emissive.w + 0.5);
     let alpha_mode = u32(model_data.material.w + 0.5);

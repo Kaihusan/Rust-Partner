@@ -279,12 +279,97 @@ src/
     └── blit.wgsl        # fullscreen SSAA blit + menu compositing
 ```
 
+## Milestone 7 (Partner Otonom & Ekspresi) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Ekspresi wajah | `src/render/expression.rs`, `src/render/animation.rs` | Rig tidak punya morph target; 20 bone wajah di bawah `Bip001Head` dianimasikan untuk senyum, kaget, sedih, marah, sayang, berpikir, plus micro-motion. Pose diterapkan setelah clip dan gaze. |
+| Decal ekspresi | `src/render/mod.rs`, `src/render/shader.wgsl`, `assets/ui/face_decals.png` | Atlas 7 tile diproyeksikan ke UV wajah pada rect `[0.36,0.36,0.64,0.66]`; hanya material `Face`. Crossfade bobot pose + decal 0,28 s. |
+| Partner brain | `src/partner.rs` | Mood, affection, energi, ingatan nama, reaksi pet/drag/chat, obrolan proaktif kontekstual (jam, foreground app), balasan lokal bilingual. |
+| LLM opsional | `src/partner.rs` | Aktif jika `RP_LLM_KEY`/`OPENAI_API_KEY` di-set; request OpenAI-compatible di thread terpisah dengan timeout 25 s dan fallback lokal. |
+| UI partner | `src/render/ui.rs`, `src/render/font.rs` | Speech bubble, menu konteks, panel pengaturan, chat bar; layout piksel + atlas Segoe UI runtime. Chat satu baris menampilkan tail saat teks panjang. |
+| Interaksi baru | `src/app.rs` | Klik = pet, double-click = chat, klik kanan = menu (Ngobrol/Pengaturan/Keluar). Tidak ada tombol animasi manual. Esc menutup UI atau keluar; Enter membuka/mengirim chat. |
+| Pengaturan | `src/app.rs`, `src/render/ui.rs` | Bahasa ID/EN, otonomi on/off, window-perch on/off, status AI online/offline. |
+| Jalan keliling layar | `src/app.rs`, `src/autonomy.rs` | `Decision::Walk` memutar clip walk sambil menggeser window ~95 px/s, arah ke sisi lapang, dijepit ke bounds monitor. Berhenti di tepi, UI, drag, atau perch. |
+| Ekspresi otonom | `src/partner.rs` | Ekspresi idle berganti tiap 9–21 s; mood dan sentimen chat memilih ekspresi; tidak ada blink karena tidak ada bone kelopak. |
+
+### Pelajaran teknis
+
+1. **Tanpa blendshape, wajah harus dianimasikan lewat bone + tekstur.**
+   Pose bone saja terlalu halus pada kamera full-body, sedangkan decal saja terlihat
+   datar. Kombinasi keduanya memberi bentuk mulut/alis dan perubahan silhouette.
+
+2. **Netral tidak boleh mengencerkan decal ekspresi.**
+   Bobot total dipakai sebagai strength decal, dan ekspresi netral diberi bobot nol.
+   Tanpa ini, transisi dari senyum ke netral memudar dua kali lebih cepat.
+
+3. **Atlas decal tidak boleh memakai mipmap.**
+   Tile 512×512 bersebelahan; mipmap level rendah mencampur tile tetangga dan
+   menimbulkan warna bocor di sekitar mulut. Decal di-upload tanpa mipmap.
+
+4. **Chat input perlu perilaku text field.**
+   Bar selebar 460 px hanya muat ~50 karakter. Menampilkan suffix yang muat
+   (bukan memotong dari awal) membuat caret tetap terlihat saat mengetik panjang.
+
+5. **Jalan otomatis adalah gerakan window, bukan root motion.**
+   Clip walk berjalan in-place. App memilih arah berdasarkan ruang kiri/kanan,
+   menggeser `outer_position` per frame, memutar badan ke arah gerak, dan berhenti
+   saat mencapai bounds monitor atau saat user membuka UI/drag.
+
+6. **UI harus mematikan click-through sebelum panel bisa diklik.**
+   Window transparan tetap meneruskan klik sampai `WS_EX_TRANSPARENT` dicabut.
+   `ui_open` membuat seluruh overlay interaktif pada tick berikutnya; panel juga
+   mengembalikan karakter dari perch agar posisinya tidak keluar layar.
+
+7. **LLM tidak boleh memblokir render loop.**
+   Request berjalan di thread dan hasilnya dipoll lewat channel. Timeout 25 s
+   memunculkan balasan penyelamat; error koneksi memakai balasan lokal.
+
+### Validasi yang sudah dilakukan
+
+- ✓ `cargo check --all-targets` clean
+- ✓ `cargo test --quiet` — 23 tests pass (termasuk ekspresi, UI, partner, autonomy walk)
+- ✓ Capture wajah netral/senyum/kaget/sedih/marah — pose dan decal terlihat, mulut berubah
+- ✓ Capture menu, pengaturan, dan chat — layout, teks Indonesia/Inggris, toggle, dan status AI benar
+- ✓ Autonomi fast: walk pertama x=200 → 566 (3,85 s), walk kedua 566 → 1020 (4,78 s), finish log benar
+- ✓ Arah jalan: badan berputar ke profil kanan (yaw +1,57) dan kiri (−1,57), capture
+  menunjukkan karakter menghadap arah gerak, bukan meluncur menyamping
+- ✓ Interaksi end-to-end via synthetic mouse/keyboard: pet, double-click chat, klik kanan menu,
+  kirim chat, ingatan nama ("Nao"), Esc, toggle bahasa, otonomi on/off, dan Tutup
+- ✓ LLM opsional diuji dengan mock OpenAI-compatible lokal: balasan mock tampil dan
+  panel menunjukkan "AI online"; fallback lokal tetap aktif saat key kosong
+
+### Struktur file
+
+```
+src/
+├── main.rs          # entry point, RP_LOG, module declarations
+├── app.rs           # state + ApplicationHandler: interaksi, chat, drag, perch, jalan, autonomy
+├── partner.rs       # partner brain: mood, affection, balasan lokal, LLM async + tests
+├── i18n.rs          # helper bahasa Indonesia/Inggris
+├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
+├── autonomy.rs      # rule-based behavior scheduler + walk decisions + tests
+├── perch.rs         # perch placement math + tests
+└── render/
+    ├── mod.rs           # Renderer: surface, SSAA, PBR pipeline, UI, ekspresi, screenshot
+    ├── gltf_loader.rs   # GLB loader, skinning, materials, clip sampling, procedural gestures
+    ├── retarget.rs      # external clip retargeting onto the target skeleton
+    ├── expression.rs    # facial bone poses + micro-motion + tests
+    ├── animation.rs     # Action/ActionState, Expression, decal layer
+    ├── ui.rs            # immediate-mode speech/menu/settings/chat + tests
+    ├── font.rs          # runtime glyph metrics
+    ├── shader.wgsl      # PBR, normal mapping, alpha, face decal, tone mapping
+    └── blit.wgsl        # fullscreen SSAA blit + UI compositing
+```
+
 ## Next Steps
 
 - [ ] Library animasi lebih luas (idle variation, emote, duduk) + pemilihan clip per model
 - [ ] Auto-mapping bone untuk rig target non-Bip001
-- [ ] LLM chat integration (provider-agnostic)
+- [ ] Persistensi pengaturan (bahasa, otonomi, perch) antar restart
 - [ ] Vision / screen awareness via LLM
 - [ ] Screen control (synthetic input) — harus ada permission system
 - [ ] Karakter 2D (sprite sheet) sebagai alternatif render mode
-- [ ] Settings window (ukuran, opacity, hotkey, dll)
+- [ ] Ukuran/opacity/click-through/hotkey configurable dari settings

@@ -41,6 +41,7 @@ pub struct TextureData {
     pub rgba: Vec<u8>,
 }
 pub struct LoadedPrimitive {
+    pub material_name: String,
     pub transform: Mat4,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -389,6 +390,7 @@ impl LoadedModel {
         action: super::animation::ActionState,
         gaze: Vec2,
         external: Option<&super::retarget::RetargetSet>,
+        expressions: &[(super::animation::Expression, f32)],
     ) -> (Vec<Mat4>, Mat4, Vec3) {
         // Sample the model's base clip first (a static bind pose for Aemeath);
         // every expressive motion below is authored procedurally on top of it.
@@ -437,6 +439,9 @@ impl LoadedModel {
             1.0
         };
         self.apply_gaze(&mut nodes, gaze, gaze_scale);
+        for &(expression, amount) in expressions {
+            self.apply_expression(&mut nodes, expression, amount, t);
+        }
         let (matrices, mesh) = self.skin_from_nodes(nodes);
         (matrices, mesh, bob)
     }
@@ -857,6 +862,7 @@ pub fn load(path: &Path) -> Result<LoadedModel> {
                 gltf::material::AlphaMode::Blend => AlphaMode::Blend,
             };
             primitives.push(LoadedPrimitive {
+                material_name: material.name().unwrap_or("").to_owned(),
                 transform,
                 vertices,
                 indices,
