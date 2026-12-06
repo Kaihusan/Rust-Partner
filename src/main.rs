@@ -9,6 +9,7 @@ mod perch;
 mod platform;
 mod render;
 mod tray;
+mod vision;
 
 fn main() -> anyhow::Result<()> {
     let level = match std::env::var("RP_LOG").as_deref() {

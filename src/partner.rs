@@ -156,6 +156,9 @@ pub struct Partner {
     llm: Option<LlmConfig>,
     pending: Option<Receiver<Result<String, String>>>,
     pending_since: f32,
+    /// `true` while the pending request is a proactive screen observation, so
+    /// a failed request stays quiet instead of inventing a chat reply.
+    pending_observation: bool,
 }
 
 impl Partner {
@@ -201,6 +204,7 @@ impl Partner {
             llm,
             pending: None,
             pending_since: 0.0,
+            pending_observation: false,
         };
         let hello = partner.language.pick(
             "Halo! Aku Aemeath, partner kecilmu.",
@@ -212,6 +216,11 @@ impl Partner {
 
     pub fn online(&self) -> bool {
         self.llm.is_some()
+    }
+
+    /// Whether a proactive screen observation can start right now.
+    pub fn can_observe(&self) -> bool {
+        self.llm.is_some() && self.pending.is_none()
     }
 
     /// Capture only what should survive a restart. History is capped again on
@@ -459,6 +468,13 @@ impl Partner {
     }
 
     pub fn chat(&mut self, now: f32, text: &str) {
+        self.chat_with_screen(now, text, None);
+    }
+
+    /// Chat with an optional screen capture (JPEG data URL) attached to the
+    /// latest user message. Only vision-capable models understand the image,
+    /// so the app only passes one when the user enabled screen awareness.
+    pub fn chat_with_screen(&mut self, now: f32, text: &str, screen: Option<&str>) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -482,17 +498,24 @@ impl Partner {
         }
 
         if self.pending.is_some() {
-            let line = self.language.pick(
-                "Sebentar, aku masih mikir...",
-                "One moment, I'm still thinking...",
-            );
-            self.say(now, line, 3.0);
-            return;
+            if self.pending_observation {
+                // A background observation is optional; a real question wins.
+                self.pending = None;
+                self.pending_observation = false;
+            } else {
+                let line = self.language.pick(
+                    "Sebentar, aku masih mikir...",
+                    "One moment, I'm still thinking...",
+                );
+                self.say(now, line, 3.0);
+                return;
+            }
         }
 
         if let Some(config) = &self.llm {
-            let system = self.system_prompt();
-            let messages = self.request_messages(system);
+            let screen = screen.filter(|screen| !screen.is_empty());
+            let system = self.system_prompt(screen.is_some());
+            let messages = self.request_messages(system, screen);
             let config = LlmConfig {
                 url: config.url.clone(),
                 key: config.key.clone(),
@@ -500,6 +523,7 @@ impl Partner {
             };
             self.pending = Some(spawn_llm(config, messages));
             self.pending_since = now;
+            self.pending_observation = false;
             self.expression_hold = Some(ExpressionHold {
                 expression: Expression::Thinking,
                 until: now + 30.0,
@@ -514,14 +538,72 @@ impl Partner {
         }
     }
 
+    /// Take a quiet look at the user's screen and make one short remark.
+    /// Returns `false` when the LLM is offline or another request is running.
+    pub fn observe_screen(&mut self, now: f32, screen: &str) -> bool {
+        let Some(config) = &self.llm else {
+            return false;
+        };
+        if self.pending.is_some() || screen.is_empty() {
+            return false;
+        }
+        let config = LlmConfig {
+            url: config.url.clone(),
+            key: config.key.clone(),
+            model: config.model.clone(),
+        };
+        let instruction = self.language.pick(
+            "Ini tangkapan layar user saat ini. Beri satu komentar singkat, hangat, dan \
+             natural tentang apa yang sedang mereka kerjakan. Jangan sebut kata screenshot, \
+             dan jangan mengulang detail sensitif seperti password, token, atau pesan pribadi.",
+            "This is a capture of the user's current screen. Give one short, warm, natural \
+             remark about what they are working on. Do not mention the word screenshot, and \
+             never repeat sensitive details such as passwords, tokens, or private messages.",
+        );
+        let messages = vec![
+            serde_json::json!({
+                "role": "system",
+                "content": self.system_prompt(true),
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": instruction},
+                    {"type": "image_url", "image_url": {"url": screen}},
+                ],
+            }),
+        ];
+        self.pending = Some(spawn_llm(config, messages));
+        self.pending_since = now;
+        self.pending_observation = true;
+        self.expression_hold = Some(ExpressionHold {
+            expression: Expression::Thinking,
+            until: now + 30.0,
+        });
+        tracing::debug!("observing the user's screen");
+        true
+    }
+
     fn finish_reply(&mut self, now: f32, reply: String) {
+        self.finish_reply_inner(now, reply, true);
+    }
+
+    /// Show a proactive observation without adding an assistant turn that has
+    /// no matching user message to the persisted chat history.
+    fn finish_observation(&mut self, now: f32, reply: String) {
+        self.finish_reply_inner(now, reply, false);
+    }
+
+    fn finish_reply_inner(&mut self, now: f32, reply: String, record: bool) {
         let reply = reply.trim().to_owned();
         if reply.is_empty() {
             return;
         }
-        self.history.push((false, reply.clone()));
-        if self.history.len() > 12 {
-            self.history.remove(0);
+        if record {
+            self.history.push((false, reply.clone()));
+            if self.history.len() > 12 {
+                self.history.remove(0);
+            }
         }
         let hold = (4.0 + reply.chars().count() as f32 / 26.0).clamp(4.5, 10.0);
         self.say(now, &reply, hold);
@@ -544,9 +626,11 @@ impl Partner {
 
     fn poll_llm(&mut self, now: f32) {
         let result = self.pending.as_ref().map(|receiver| receiver.try_recv());
+        let observation = self.pending_observation;
         match result {
             Some(Ok(Ok(reply))) => {
                 self.pending = None;
+                self.pending_observation = false;
                 let reply: String = reply
                     .replace('\n', " ")
                     .split_whitespace()
@@ -555,11 +639,22 @@ impl Partner {
                     .chars()
                     .take(280)
                     .collect();
-                self.finish_reply(now, reply);
+                if observation {
+                    self.finish_observation(now, reply);
+                } else {
+                    self.finish_reply(now, reply);
+                }
             }
             Some(Ok(Err(error))) => {
                 self.pending = None;
+                self.pending_observation = false;
                 tracing::warn!("LLM request failed: {error}");
+                if observation {
+                    // A failed background observation stays quiet; there is no
+                    // user question to fall back to.
+                    self.expression_hold = None;
+                    return;
+                }
                 let last = self
                     .last_user_message
                     .clone()
@@ -574,6 +669,11 @@ impl Partner {
             Some(Err(TryRecvError::Empty)) => {
                 if now - self.pending_since > 35.0 {
                     self.pending = None;
+                    self.pending_observation = false;
+                    if observation {
+                        self.expression_hold = None;
+                        return;
+                    }
                     let line = self.language.pick(
                         "AI-nya lama jawab. Aku temani dulu ya.",
                         "The AI is taking a while. I'll keep you company.",
@@ -583,6 +683,10 @@ impl Partner {
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.pending = None;
+                if self.pending_observation {
+                    self.expression_hold = None;
+                }
+                self.pending_observation = false;
             }
             None => {}
         }
@@ -887,27 +991,50 @@ impl Partner {
         }
     }
 
-    fn system_prompt(&self) -> String {
+    fn system_prompt(&self, screen: bool) -> String {
         let language = match self.language {
             Language::Indonesian => "Indonesian",
             Language::English => "English",
         };
         let name = self.user_name.as_deref().unwrap_or("unknown");
+        let vision = if screen {
+            " An image of the user's screen may be attached to the latest message; \
+             use it to understand what they are working on, but never repeat passwords, \
+             tokens, private messages, or other sensitive details."
+        } else {
+            ""
+        };
         format!(
             "You are Aemeath, a warm, playful desktop companion who lives on the user's screen. \
              Reply in {language}. Keep every reply to 1-2 short sentences (max 220 characters), \
              no markdown, no lists, no emoji spam. Be emotionally attentive and a little teasing, \
              but never claim to be human or to have a physical body. The user's name is {name}. \
-             If the user seems sad or tired, comfort them gently."
+             If the user seems sad or tired, comfort them gently.{vision}"
         )
     }
 
-    fn request_messages(&self, system: String) -> Vec<serde_json::Value> {
+    fn request_messages(&self, system: String, screen: Option<&str>) -> Vec<serde_json::Value> {
         let mut messages = vec![serde_json::json!({
             "role": "system",
             "content": system,
         })];
-        for (is_user, content) in &self.history {
+        // Only the newest user message carries the screen image, so earlier
+        // turns stay small and cheap.
+        let last_user = self.history.iter().rposition(|(is_user, _)| *is_user);
+        for (index, (is_user, content)) in self.history.iter().enumerate() {
+            if *is_user
+                && Some(index) == last_user
+                && let Some(screen) = screen
+            {
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": content},
+                        {"type": "image_url", "image_url": {"url": screen}},
+                    ],
+                }));
+                continue;
+            }
             messages.push(serde_json::json!({
                 "role": if *is_user { "user" } else { "assistant" },
                 "content": content,
@@ -1038,6 +1165,81 @@ mod tests {
     fn speech_fades_out() {
         let partner = Partner::new(0.0);
         assert!(partner.speech(100.0).is_none());
+    }
+
+    #[test]
+    fn screen_image_is_attached_to_the_latest_user_message() {
+        let mut partner = Partner::new(0.0);
+        partner.history.push((true, "first".to_owned()));
+        partner.history.push((false, "reply".to_owned()));
+        partner.history.push((true, "look at this".to_owned()));
+        let image = "data:image/jpeg;base64,abc";
+        let messages = partner.request_messages(partner.system_prompt(true), Some(image));
+        assert_eq!(messages.len(), 4);
+        assert!(messages[1]["content"].is_string());
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(messages[3]["content"][0]["text"], "look at this");
+        assert_eq!(messages[3]["content"][1]["image_url"]["url"], image);
+
+        let text_only = partner.request_messages(partner.system_prompt(false), None);
+        assert!(
+            text_only
+                .iter()
+                .skip(1)
+                .all(|message| message["content"].is_string())
+        );
+    }
+
+    #[test]
+    fn quiet_observation_failure_and_success_do_not_pollute_history() {
+        let mut partner = Partner::new_with_language(0.0, Language::English);
+        partner.llm = None;
+        partner.history.clear();
+        partner.speech = None;
+
+        let (sender, receiver) = mpsc::channel::<Result<String, String>>();
+        sender.send(Err("offline".to_owned())).expect("send error");
+        partner.pending = Some(receiver);
+        partner.pending_observation = true;
+        partner.expression_hold = Some(ExpressionHold {
+            expression: Expression::Thinking,
+            until: 100.0,
+        });
+        partner.poll_llm(10.0);
+        assert!(partner.pending.is_none());
+        assert!(partner.expression_hold.is_none());
+        assert!(partner.speech.is_none());
+        assert!(partner.history.is_empty());
+
+        let (sender, receiver) = mpsc::channel::<Result<String, String>>();
+        sender
+            .send(Ok("That looks like a tricky bug.".to_owned()))
+            .expect("send reply");
+        partner.pending = Some(receiver);
+        partner.pending_observation = true;
+        partner.poll_llm(20.0);
+        assert!(partner.pending.is_none());
+        assert_eq!(
+            partner.speech.as_ref().map(|speech| speech.text.as_str()),
+            Some("That looks like a tricky bug.")
+        );
+        assert!(partner.history.is_empty());
+    }
+
+    #[test]
+    fn a_real_question_replaces_a_pending_observation() {
+        let mut partner = Partner::new_with_language(0.0, Language::English);
+        partner.llm = None;
+        partner.history.clear();
+        let (sender, receiver) = mpsc::channel::<Result<String, String>>();
+        partner.pending = Some(receiver);
+        partner.pending_observation = true;
+        partner.chat_with_screen(10.0, "hello there", None);
+        assert!(partner.pending.is_none());
+        assert_eq!(partner.history.len(), 2);
+        assert!(partner.history[0].0);
+        assert_eq!(partner.history[0].1, "hello there");
+        drop(sender);
     }
 
     #[test]

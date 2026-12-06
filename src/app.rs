@@ -20,6 +20,7 @@ use crate::perch;
 use crate::platform;
 use crate::render::{RenderStatus, Renderer, ui};
 use crate::tray::{self, Tray};
+use crate::vision;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum UiMode {
@@ -32,6 +33,15 @@ enum UiMode {
         hover: Option<ui::SettingsItem>,
     },
     Chat,
+}
+
+/// What a background screen capture is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisionJobKind {
+    /// Pre-capture when chat opens, so sending does not block on GDI/JPEG.
+    Chat,
+    /// A sparse proactive observation.
+    Observe,
 }
 
 pub struct App {
@@ -86,6 +96,19 @@ pub struct App {
     autostart_enabled: bool,
     tray: Option<Tray>,
     window_visible: bool,
+    vision_enabled: bool,
+    vision_available: bool,
+    /// The current run was started with `RP_VISION`; keep that diagnostic
+    /// override out of the persisted config.
+    vision_override: bool,
+    vision_next_at: f32,
+    vision_region: Option<platform::WindowRect>,
+    vision_monitor: Option<platform::WindowRect>,
+    vision_job: Option<(
+        VisionJobKind,
+        std::sync::mpsc::Receiver<Result<vision::Frame, String>>,
+    )>,
+    chat_vision: Option<String>,
 }
 
 impl Default for App {
@@ -142,6 +165,14 @@ impl Default for App {
             autostart_enabled: false,
             tray: None,
             window_visible: true,
+            vision_enabled: false,
+            vision_available: false,
+            vision_override: false,
+            vision_next_at: f32::INFINITY,
+            vision_region: None,
+            vision_monitor: None,
+            vision_job: None,
+            chat_vision: None,
         }
     }
 }
@@ -191,6 +222,20 @@ fn position_on_screen(window: &Window, position: PhysicalPosition<i32>) -> bool 
         let m_right = m_left + size.width as i32;
         let m_bottom = m_top + size.height as i32;
         left < m_right && right > m_left && top < m_bottom && bottom > m_top
+    })
+}
+
+/// Monitor currently holding the overlay, used as the vision capture fallback
+/// before the first foreground-window poll.
+fn overlay_monitor(window: &Window) -> Option<platform::WindowRect> {
+    let monitor = window.current_monitor()?;
+    let origin = monitor.position();
+    let size = monitor.size();
+    Some(platform::WindowRect {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + size.width as i32,
+        bottom: origin.y + size.height as i32,
     })
 }
 
@@ -262,6 +307,10 @@ impl App {
         if let Some(window) = &self.window {
             window.focus_window();
         }
+        if self.vision_enabled && self.vision_available && self.partner.online() {
+            // Capture while the user types; the send path stays non-blocking.
+            self.begin_vision_capture(VisionJobKind::Chat);
+        }
         tracing::debug!("chat opened");
         self.push_ui(now);
     }
@@ -269,6 +318,10 @@ impl App {
     fn close_ui(&mut self, now: f32) {
         self.ui = UiMode::None;
         self.chat_text.clear();
+        if matches!(self.vision_job, Some((VisionJobKind::Chat, _))) {
+            self.vision_job = None;
+        }
+        self.chat_vision = None;
         self.autonomy.defer(now, 2.0);
         tracing::debug!("ui closed");
         self.push_ui(now);
@@ -294,6 +347,22 @@ impl App {
                 self.save_config();
             }
             ui::SettingsItem::Perch => self.toggle_perch(now),
+            ui::SettingsItem::Vision => {
+                if self.vision_available {
+                    self.vision_enabled = !self.vision_enabled;
+                    if self.vision_enabled {
+                        // Let the user settle before the first observation.
+                        self.vision_next_at = now + 30.0;
+                    } else {
+                        self.vision_job = None;
+                        self.chat_vision = None;
+                    }
+                    self.save_config();
+                    tracing::info!(enabled = self.vision_enabled, "screen vision changed");
+                } else {
+                    tracing::debug!("screen vision is not available on this platform");
+                }
+            }
             ui::SettingsItem::Autostart => {
                 let desired = !self.autostart_enabled;
                 match autostart::set_enabled(desired) {
@@ -318,7 +387,29 @@ impl App {
             return;
         }
         tracing::debug!(chars = text.chars().count(), "chat sent");
-        self.partner.chat(now, &text);
+        let vision_ready = self.vision_enabled && self.vision_available && self.partner.online();
+        let screen = if vision_ready {
+            if let Some(screen) = self.chat_vision.take() {
+                Some(screen)
+            } else {
+                // The pre-capture is still running or failed; fall back to one
+                // synchronous capture so the question still gets screen context.
+                if matches!(self.vision_job, Some((VisionJobKind::Chat, _))) {
+                    self.vision_job = None;
+                }
+                self.capture_screen()
+            }
+        } else {
+            None
+        };
+        match screen {
+            Some(screen) => self.partner.chat_with_screen(now, &text, Some(&screen)),
+            None => self.partner.chat(now, &text),
+        }
+        if vision_ready && matches!(self.ui, UiMode::Chat) {
+            // Prepare a fresh frame for the next question in this chat.
+            self.begin_vision_capture(VisionJobKind::Chat);
+        }
         self.autonomy.defer(now, 4.0);
     }
 
@@ -358,13 +449,23 @@ impl App {
         renderer.set_menu(menu, menu_hover);
         renderer.set_settings(settings, settings_hover);
         renderer.set_chat(chat_text, caret);
-        renderer.set_ui_status(autonomy, perch, self.autostart_enabled, online);
+        renderer.set_ui_status(
+            autonomy,
+            perch,
+            self.vision_enabled,
+            self.vision_available,
+            self.autostart_enabled,
+            online,
+        );
     }
 
     fn save_config(&mut self) {
         self.config.language = self.partner.language;
         self.config.autonomy = self.autonomy.enabled();
         self.config.perch = self.perch_enabled;
+        if !self.vision_override {
+            self.config.vision = self.vision_enabled;
+        }
         self.config.partner = self.partner.snapshot();
         if let Some(position) = self.free_position {
             self.config.window = Some([position.x, position.y]);
@@ -379,6 +480,129 @@ impl App {
         event_loop.exit();
     }
 
+    /// Region and monitor to capture: the last real work window, falling back
+    /// to the overlay's monitor before the first foreground poll.
+    fn screen_capture_region(
+        &self,
+    ) -> (Option<platform::WindowRect>, Option<platform::WindowRect>) {
+        let monitor = self.vision_monitor.or_else(|| {
+            self.window
+                .as_ref()
+                .and_then(|window| overlay_monitor(window))
+        });
+        (self.vision_region, monitor)
+    }
+
+    fn begin_vision_capture(&mut self, kind: VisionJobKind) {
+        if !self.vision_available {
+            return;
+        }
+        if kind == VisionJobKind::Chat {
+            self.chat_vision = None;
+        }
+        let (region, monitor) = self.screen_capture_region();
+        self.vision_job = Some((kind, vision::capture_async(region, monitor)));
+    }
+
+    /// Capture the active work window synchronously. Only used as a fallback
+    /// when the pre-chat capture is not ready.
+    fn capture_screen(&self) -> Option<String> {
+        if !self.vision_available {
+            return None;
+        }
+        let (region, monitor) = self.screen_capture_region();
+        match vision::capture(region, monitor) {
+            Ok(frame) => {
+                tracing::debug!(
+                    width = frame.width,
+                    height = frame.height,
+                    bytes = frame.data_url.len(),
+                    "screen attached to LLM request"
+                );
+                Some(frame.data_url)
+            }
+            Err(err) => {
+                tracing::warn!("screen capture failed: {err}");
+                None
+            }
+        }
+    }
+
+    fn poll_vision_capture(&mut self, now: f32) {
+        let received = self
+            .vision_job
+            .as_ref()
+            .map(|(_, receiver)| receiver.try_recv());
+        let Some(received) = received else {
+            return;
+        };
+        match received {
+            Ok(Ok(frame)) => {
+                let Some((kind, _)) = self.vision_job.take() else {
+                    return;
+                };
+                match kind {
+                    VisionJobKind::Chat => {
+                        if matches!(self.ui, UiMode::Chat) {
+                            tracing::debug!(
+                                width = frame.width,
+                                height = frame.height,
+                                bytes = frame.data_url.len(),
+                                "screen pre-captured for chat"
+                            );
+                            self.chat_vision = Some(frame.data_url);
+                        }
+                    }
+                    VisionJobKind::Observe => {
+                        let idle_too_long = self.idle_seconds.is_some_and(|idle| idle > 120.0);
+                        if self.vision_enabled
+                            && self.partner.can_observe()
+                            && !self.ui_open()
+                            && !self.dragging
+                            && !self.fullscreen_active
+                            && self.window_visible
+                            && self.partner.speech(now).is_none()
+                            && !idle_too_long
+                            && self.partner.observe_screen(now, &frame.data_url)
+                        {
+                            tracing::info!("partner is observing the screen");
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                self.vision_job = None;
+                tracing::warn!("screen capture failed: {err}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.vision_job = None;
+            }
+        }
+    }
+
+    /// Occasionally let the partner look at the active window and comment.
+    /// Kept sparse and opt-in: at most once every four minutes, only while the
+    /// user is present and the overlay is idle.
+    fn maybe_observe_screen(&mut self, now: f32) {
+        if !self.vision_enabled
+            || !self.vision_available
+            || !self.partner.can_observe()
+            || self.vision_job.is_some()
+            || now < self.vision_next_at
+            || self.ui_open()
+            || self.dragging
+            || self.fullscreen_active
+            || !self.window_visible
+            || self.partner.speech(now).is_some()
+            || self.idle_seconds.is_some_and(|idle| idle > 120.0)
+        {
+            return;
+        }
+        self.vision_next_at = now + 240.0;
+        self.begin_vision_capture(VisionJobKind::Observe);
+    }
+
     fn set_window_visible(&mut self, visible: bool, now: f32) {
         if self.window_visible == visible {
             return;
@@ -388,6 +612,8 @@ impl App {
             if self.ui_open() {
                 self.close_ui(now);
             }
+            self.vision_job = None;
+            self.chat_vision = None;
         }
         if let Some(window) = &self.window {
             window.set_visible(visible);
@@ -804,6 +1030,22 @@ impl App {
             self.last_context_poll = now;
             self.idle_seconds = platform::idle_seconds();
             self.foreground = platform::foreground_window();
+            if self.vision_enabled
+                && self.vision_available
+                && let Some(geometry) = platform::foreground_geometry()
+                && Some(geometry.hwnd) != self.own_hwnd
+                && !geometry.shell
+                && !geometry.popup
+            {
+                // Remember the last real work window even while the overlay is
+                // focused, so opening chat does not send a picture of itself.
+                if geometry.rect.is_some() {
+                    self.vision_region = geometry.rect;
+                }
+                if geometry.monitor.is_some() {
+                    self.vision_monitor = geometry.monitor;
+                }
+            }
             let fullscreen = self.foreground.as_ref().is_some_and(|foreground| {
                 foreground.fullscreen && Some(foreground.hwnd) != self.own_hwnd
             });
@@ -837,6 +1079,7 @@ impl App {
 
         let busy =
             self.ui_open() || self.dragging || self.fullscreen_active || !self.window_visible;
+        self.poll_vision_capture(now);
         let foreground_process = self.foreground.as_ref().map(|f| f.process.clone());
         self.partner.tick(PartnerContext {
             now,
@@ -844,6 +1087,7 @@ impl App {
             foreground_process: foreground_process.as_deref(),
             busy,
         });
+        self.maybe_observe_screen(now);
         self.push_ui(now);
 
         if !self.manual_action {
@@ -978,6 +1222,20 @@ impl ApplicationHandler for App {
                 let language = Language::env_override().unwrap_or(config.language);
                 self.partner = Partner::new_with_language(0.0, language);
                 self.partner.restore(&config.partner, 0.0);
+                self.vision_available = vision::SUPPORTED;
+                let vision_env = std::env::var("RP_VISION");
+                self.vision_override =
+                    matches!(vision_env.as_deref(), Ok("0" | "off" | "1" | "on"));
+                self.vision_enabled = match vision_env.as_deref() {
+                    Ok("0") | Ok("off") => false,
+                    Ok("1") | Ok("on") => self.vision_available,
+                    _ => self.vision_available && config.vision,
+                };
+                self.vision_next_at = 75.0;
+                self.vision_region = None;
+                self.vision_monitor = None;
+                self.vision_job = None;
+                self.chat_vision = None;
                 self.autostart_enabled = autostart::is_enabled();
                 if self.autostart_enabled
                     && let Err(err) = autostart::set_enabled(true)
@@ -1013,6 +1271,7 @@ impl ApplicationHandler for App {
                 tracing::info!(
                     autonomy = self.autonomy.enabled(),
                     perch = self.perch_enabled,
+                    vision = self.vision_enabled,
                     llm = self.partner.online(),
                     "desktop integration ready"
                 );

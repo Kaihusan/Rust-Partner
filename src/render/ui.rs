@@ -51,14 +51,16 @@ pub enum SettingsItem {
     Language,
     Autonomy,
     Perch,
+    Vision,
     Autostart,
     Close,
 }
 
-pub const SETTINGS_ITEMS: [SettingsItem; 5] = [
+pub const SETTINGS_ITEMS: [SettingsItem; 6] = [
     SettingsItem::Language,
     SettingsItem::Autonomy,
     SettingsItem::Perch,
+    SettingsItem::Vision,
     SettingsItem::Autostart,
     SettingsItem::Close,
 ];
@@ -91,6 +93,8 @@ pub struct UiState {
     pub chat: Option<ChatState>,
     pub autonomy: bool,
     pub perch: bool,
+    pub vision: bool,
+    pub vision_available: bool,
     pub autostart: bool,
     pub llm_online: bool,
 }
@@ -671,6 +675,15 @@ fn draw_settings(
                 },
                 state.perch,
             ),
+            SettingsItem::Vision => (
+                state.language.pick("Lihat layar", "Screen vision"),
+                if state.vision && state.vision_available {
+                    state.language.pick("Aktif", "On").to_owned()
+                } else {
+                    state.language.pick("Mati", "Off").to_owned()
+                },
+                state.vision && state.vision_available,
+            ),
             SettingsItem::Autostart => (
                 state.language.pick("Mulai otomatis", "Start at login"),
                 if state.autostart {
@@ -682,13 +695,18 @@ fn draw_settings(
             ),
             SettingsItem::Close => unreachable!(),
         };
+        let label_color = if matches!(item, SettingsItem::Vision) && !state.vision_available {
+            MUTED
+        } else {
+            TEXT
+        };
         push_text(
             mesh,
             label,
             rect.x + 22.0,
             row.y + row.h * 0.5 + 6.0,
             1.0,
-            TEXT,
+            label_color,
             w,
             h,
         );
@@ -836,14 +854,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_hit_test_reaches_autostart_and_close() {
+    fn settings_hit_test_reaches_vision_autostart_and_close() {
         let rect = settings_rect(640, 640);
-        let autostart_y = rect.y + SETTINGS_HEADER + 3.0 * SETTINGS_ROW + 10.0;
+        let vision_y = rect.y + SETTINGS_HEADER + 3.0 * SETTINGS_ROW + 10.0;
+        assert_eq!(
+            settings_item_at(rect.x + 20.0, vision_y, 640, 640),
+            Some(SettingsItem::Vision)
+        );
+        let autostart_y = rect.y + SETTINGS_HEADER + 4.0 * SETTINGS_ROW + 10.0;
         assert_eq!(
             settings_item_at(rect.x + 20.0, autostart_y, 640, 640),
             Some(SettingsItem::Autostart)
         );
-        let close_y = rect.y + SETTINGS_HEADER + 4.0 * SETTINGS_ROW + 10.0;
+        let close_y = rect.y + SETTINGS_HEADER + 5.0 * SETTINGS_ROW + 10.0;
         assert_eq!(
             settings_item_at(rect.x + 20.0, close_y, 640, 640),
             Some(SettingsItem::Close)

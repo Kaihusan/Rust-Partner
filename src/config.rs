@@ -24,6 +24,8 @@ pub struct Config {
     pub language: Language,
     pub autonomy: bool,
     pub perch: bool,
+    /// Share a downscaled active-window capture with the vision-capable LLM.
+    pub vision: bool,
     /// Top-left corner of the free (non-perched) overlay position.
     pub window: Option<[i32; 2]>,
     pub partner: PartnerSnapshot,
@@ -35,6 +37,7 @@ impl Default for Config {
             language: Language::default(),
             autonomy: true,
             perch: false,
+            vision: false,
             window: None,
             partner: PartnerSnapshot::default(),
         }
@@ -173,6 +176,7 @@ mod tests {
             language: Language::English,
             autonomy: false,
             perch: true,
+            vision: true,
             window: Some([-120, 80]),
             partner: PartnerSnapshot {
                 user_name: Some("Nao".to_owned()),
@@ -193,6 +197,7 @@ mod tests {
         assert_eq!(loaded.language, Language::English);
         assert!(!loaded.autonomy);
         assert!(loaded.perch);
+        assert!(loaded.vision);
         assert_eq!(loaded.window, Some([-120, 80]));
         assert_eq!(loaded.partner.user_name.as_deref(), Some("Nao"));
         assert!((loaded.partner.affection - 0.72).abs() < f32::EPSILON);
@@ -207,6 +212,7 @@ mod tests {
         assert_eq!(loaded.language, Language::Indonesian);
         assert!(loaded.autonomy);
         assert!(!loaded.perch);
+        assert!(!loaded.vision);
         assert!(loaded.window.is_none());
     }
 
@@ -227,6 +233,7 @@ mod tests {
         assert!(!loaded.autonomy);
         assert_eq!(loaded.language, Language::Indonesian);
         assert!(!loaded.perch);
+        assert!(!loaded.vision);
         assert!((loaded.partner.affection - 0.35).abs() < 1e-6);
     }
 

@@ -5,7 +5,7 @@ desktop pet, dibangun dengan **Rust**. Karakter 3D dirender dari model hasil exp
 Blender (glTF/GLB), dengan partner brain lokal, LLM opsional, dan rencana dukungan
 suara.
 
-> Status: **Milestone 8 (fondasi harian) selesai** — overlay transparan,
+> Status: **Milestone 9 (screen awareness) selesai** — overlay transparan,
 > model Aemeath HQ dengan material PBR (normal/metallic-roughness/occlusion),
 > supersampling 2×, animasi idle + **clip eksternal hasil retargeting** (wave,
 > dance, walk) dengan fallback prosedural, **ekspresi wajah berbasis bone + decal**
@@ -13,8 +13,9 @@ suara.
 > mood/affection/ingatan nama dan **LLM opsional** (OpenAI-compatible), chat
 > bilingual, UI pengaturan, otonomi yang bisa **berjalan keliling layar**, kepala
 > mengikuti kursor **di seluruh desktop**, click-through, window-perch, overlay
-> otomatis tersembunyi saat fullscreen, serta **persistensi, tray icon, autostart,
-> dan single-instance** untuk pemakaian sehari-hari. Voice masih menyusul.
+> otomatis tersembunyi saat fullscreen, **screen awareness opt-in**, serta
+> **persistensi, tray icon, autostart, dan single-instance** untuk pemakaian
+> sehari-hari. Voice masih menyusul.
 
 ## Fitur yang direncanakan
 
@@ -27,9 +28,10 @@ suara.
 - [x] Supersampling 2× + tone mapping untuk tepi dan pencahayaan lebih halus
 - [x] Kepala mengikuti posisi kursor di seluruh desktop (global head tracking)
 - [x] Interaksi partner: klik = pet, double-click = chat, klik kanan = menu
-- [x] Panel pengaturan: bahasa, otonomi, window-perch, autostart, status AI
+- [x] Panel pengaturan: bahasa, otonomi, window-perch, screen vision, autostart, status AI
 - [x] Partner brain lokal: mood, affection, ingatan nama, obrolan kontekstual
 - [x] LLM opsional lewat endpoint OpenAI-compatible (aktif jika API key di-set)
+- [x] Screen awareness opt-in: window aktif dikirim ke LLM vision untuk chat dan komentar proaktif
 - [x] Click-through: area transparan meneruskan klik ke app di belakang
 - [x] Otonomi rule-based: gesture, jalan keliling layar, greeting, reaksi kursor
 - [x] Overlay tersembunyi otomatis saat app fullscreen aktif
@@ -141,10 +143,32 @@ cargo run --release
 ```
 
 Request berjalan di thread terpisah sehingga UI tetap 30 FPS. Jika koneksi gagal,
-partner kembali ke balasan lokal. Hanya teks chat (dan nama yang kamu sebutkan)
-yang dikirim ke endpoint; tidak ada screenshot atau data desktop. Endpoint harus
-kompatibel dengan format chat completions OpenAI (`choices[0].message.content`).
-Panel pengaturan menampilkan **AI online/offline** sesuai ada tidaknya key.
+partner kembali ke balasan lokal. Tanpa screen awareness, hanya teks chat (dan nama
+yang kamu sebutkan) yang dikirim ke endpoint. Endpoint harus kompatibel dengan
+format chat completions OpenAI (`choices[0].message.content`). Panel pengaturan
+menampilkan **AI online/offline** sesuai ada tidaknya key.
+
+## Screen awareness (opt-in)
+
+Karakter bisa "melihat" window yang sedang aktif kalau kamu mengaktifkannya.
+Fitur ini **mati secara default** dan capture saat ini hanya tersedia di Windows.
+
+- Aktifkan baris **Lihat layar** / **Screen vision** di Pengaturan. Baris hanya
+  bisa diaktifkan bila capture didukung; bila LLM belum online, pengaturan tetap
+  tersimpan dan mulai bekerja saat API key tersedia.
+- Saat chat dibuka, partner menangkap window non-overlay terakhir, memperkecilnya
+  ke maksimal 1152x720, lalu mengirim JPEG bersama pesanmu ke endpoint LLM.
+- Saat idle, partner sesekali (maksimal tiap 4 menit) melihat window aktif dan
+  memberi satu komentar singkat. Observasi dilewati saat UI terbuka, dragging,
+  fullscreen, overlay tersembunyi, atau user idle lebih dari 2 menit.
+- Screenshot hanya ada di memori selama request; tidak ditulis ke disk dan tidak
+  disimpan di config maupun history. Data tetap meninggalkan mesin lewat endpoint
+  yang sama dengan chat, jadi perlakukan seperti isi chat biasa.
+- Prompt meminta model tidak mengulang password, token, atau pesan pribadi, dan
+  overlay/chat tidak dijadikan target capture. Tetap waspada: apa pun yang terlihat
+  di window target bisa terbaca model.
+- Fallback: bila window aktif tidak tersedia, monitor yang sama dengan overlay
+  dipakai. Di platform non-Windows baris settings dinonaktifkan.
 
 ## Window perch
 
@@ -211,6 +235,7 @@ Variabel lingkungan untuk konfigurasi dan diagnostik:
 | `RP_EXIT_AFTER` | Keluar otomatis setelah N detik (diagnostik/capture). |
 | `RP_NO_HIDE_FULLSCREEN` | Jangan sembunyikan overlay saat fullscreen. |
 | `RP_PERCH` | `1`/`on` untuk mengaktifkan window-perch saat start; default mengikuti config. |
+| `RP_VISION` | `1`/`on` atau `0`/`off` untuk override screen awareness; default mengikuti config. Override ini tidak mengubah config tersimpan. |
 | `RP_DEBUG_CONTEXT` | Log foreground window info setiap berubah. |
 | `RP_LLM_KEY` / `OPENAI_API_KEY` | API key untuk mengaktifkan LLM opsional. |
 | `RP_LLM_URL` | Endpoint chat completions (default OpenAI). |
@@ -279,6 +304,7 @@ src/
 ├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
 ├── autonomy.rs      # rule-based behavior scheduler + walk decisions + tests
 ├── perch.rs         # perhitungan posisi & skala window-perch + tests
+├── vision.rs        # capture window GDI, downscale, JPEG data URL + tests
 └── render/
     ├── mod.rs           # Renderer wgpu: surface, SSAA, pipeline PBR, UI, ekspresi, screenshot
     ├── gltf_loader.rs   # Loader GLB, skinning, material, sampling clip, gesture prosedural

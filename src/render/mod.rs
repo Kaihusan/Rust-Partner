@@ -1044,11 +1044,15 @@ impl Renderer {
         &mut self,
         autonomy: bool,
         perch: bool,
+        vision: bool,
+        vision_available: bool,
         autostart: bool,
         llm_online: bool,
     ) {
         self.ui.autonomy = autonomy;
         self.ui.perch = perch;
+        self.ui.vision = vision;
+        self.ui.vision_available = vision_available;
         self.ui.autostart = autostart;
         self.ui.llm_online = llm_online;
     }

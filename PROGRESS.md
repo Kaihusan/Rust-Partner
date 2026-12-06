@@ -448,13 +448,84 @@ src/
 └── render/          # renderer, UI, ekspresi, retargeting
 ```
 
+## Milestone 9 (Screen Awareness) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Toggle + config | `src/config.rs`, `src/render/ui.rs`, `src/app.rs` | `vision: false` default; baris **Lihat layar** / **Screen vision** dengan status mati bila platform tidak mendukung. Toggle disimpan ke config. `RP_VISION=1/0` hanya override diagnostik. |
+| Capture Windows | `src/vision.rs` | GDI `StretchBlt` dari region window non-overlay terakhir, downscale maksimal 1152x720, JPEG quality 74, base64 data URL. Fallback ke monitor yang sama. Platform lain memakai stub `SUPPORTED = false`. |
+| Capture non-blocking | `src/vision.rs`, `src/app.rs` | `capture_async` berjalan di worker thread dan dipoll dari event loop. Chat memakai pre-capture saat dibuka; observasi memakai job yang sama. |
+| Chat vision | `src/partner.rs` | `chat_with_screen` menempelkan `image_url` hanya ke pesan user terakhir; history lama tetap teks. System prompt meminta model tidak mengulang password, token, atau pesan pribadi. |
+| Observasi proaktif | `src/app.rs`, `src/partner.rs` | Maksimal tiap 4 menit saat idle; dilewati saat UI terbuka, drag, fullscreen, overlay tersembunyi, atau user idle >120 s. Gagal/timeout tetap senyap. Chat user membatalkan observasi yang masih pending. |
+| Isolasi history | `src/partner.rs` | Balasan observasi tidak masuk history karena tidak punya pasangan pesan user. `finish_observation` hanya menampilkan speech dan mood. |
+| Fallback chat | `src/app.rs` | Bila pre-capture belum selesai, `send_chat` melakukan satu capture sinkron; bila capture gagal, chat tetap berjalan tanpa gambar. |
+
+### Pelajaran teknis
+
+1. **Capture layar harus memakai window kerja terakhir, bukan foreground saat chat.**
+   Saat chat dibuka, foreground adalah overlay sendiri. Menyimpan rect window
+   non-overlay terakhir (dan monitor-nya) membuat capture fokus ke window kerja,
+   bukan seluruh layar dengan overlay di atasnya.
+
+2. **Region window bisa keluar monitor.**
+   Rect di-clip ke monitor, dan bila hasilnya terlalu kecil (<160x120) monitor
+   penuh dipakai. Ini menghindari crop dialog sempit yang tidak informatif.
+
+3. **Downscale lebih baik dilakukan oleh GDI.**
+   `StretchBlt` langsung menggambar ke ukuran target, jadi tidak perlu mengalokasikan
+   buffer 4K lalu mengecilkannya di CPU. Hasil 1920x1080 menjadi 1152x648.
+
+4. **`GetDIBits` membutuhkan bitmap yang sudah di-deselect dari DC.**
+   `SelectObject` harus mengembalikan objek sebelumnya sebelum membaca pixel;
+   semua DC/bitmap dibersihkan di jalur sukses maupun gagal.
+
+5. **JPEG + base64 tetap cukup kecil untuk chat.**
+   Capture 1129x635 menghasilkan ~45-51 KB JPEG (~60-68 KB base64), jauh di bawah
+   batas image provider, dan bisa dikirim bersama chat biasa.
+
+6. **Observasi adalah bonus, bukan permintaan user.**
+   Kegagalan, timeout, atau hasil kosong tidak boleh memunculkan fallback lokal.
+   Balasannya juga tidak boleh masuk history, supaya percakapan berikutnya tidak
+   dimulai dengan pesan assistant tanpa konteks.
+
+7. **Pre-capture harus punya fallback sinkron.**
+   Worker thread bisa belum selesai saat user langsung menekan Enter. Satu capture
+   sinkron pada saat itu lebih baik daripada mengirim chat tanpa konteks layar.
+
+### Validasi yang sudah dilakukan
+
+- ✅ `cargo fmt --check`, `cargo check --all-targets` clean
+- ✅ `cargo test` — 41 tests pass, 1 manual capture test ignored
+- ✅ `cargo clippy --all-targets` — tidak ada warning baru; warning lama tetap
+- ✅ Capture live: 1152x648, data URL 129.727 byte, JPEG valid
+- ✅ E2E chat dengan mock OpenAI-compatible: request berisi 2 message,
+  `image_url` JPEG 45.317 byte, gambar ter-decode 1129x635
+- ✅ E2E observasi proaktif: request pertama muncul pada detik ke-75, berisi
+  gambar JPEG 51.371 byte 1129x635, tanpa input chat
+- ✅ Toggle UI: klik baris **Lihat layar** mengubah `vision: false → true` di config
+- ✅ Restart membaca `vision: true` dari config; `RP_VISION=0` memaksa mati
+- ✅ Override `RP_VISION` tidak ikut tersimpan saat app keluar
+- ✅ Semua run memakai `RP_CONFIG` di folder temp agar config user tidak tersentuh
+
+### Struktur file
+
+```
+src/
+├── vision.rs        # capture GDI, crop/downscale, JPEG, base64 + tests
+├── app.rs           # state vision, pre-capture chat, polling, observasi
+├── partner.rs       # chat vision, observasi senyap, history isolation + tests
+├── config.rs        # field vision + tests
+└── render/ui.rs     # baris settings screen vision + hit-test
+```
+
 ## Next Steps
 
 - [ ] Library animasi lebih luas (idle variation, emote, duduk) + pemilihan clip per model
 - [ ] Auto-mapping bone untuk rig target non-Bip001
 - [ ] Tray icon untuk Linux (butuh dependensi tray/AppIndicator)
 - [ ] Pilihan "mulai tersembunyi di tray" dan posisi tray yang lebih kaya
-- [ ] Vision / screen awareness via LLM
 - [ ] Screen control (synthetic input) — harus ada permission system
 - [ ] Karakter 2D (sprite sheet) sebagai alternatif render mode
 - [ ] Ukuran/opacity/click-through/hotkey configurable dari settings
