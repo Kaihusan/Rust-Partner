@@ -7,11 +7,14 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::i18n::Language;
 use crate::render::Expression;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mood {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mood {
+    #[default]
     Neutral,
     Happy,
     Excited,
@@ -103,6 +106,29 @@ impl Rng {
     }
 }
 
+/// The long-term part of the partner that survives a restart. Transient state
+/// (current speech bubble, pending LLM request, random generator) is left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartnerSnapshot {
+    pub user_name: Option<String>,
+    pub affection: f32,
+    pub mood: Mood,
+    /// `(from_user, text)` pairs, oldest first, capped at 12 entries.
+    pub history: Vec<(bool, String)>,
+}
+
+impl Default for PartnerSnapshot {
+    fn default() -> Self {
+        Self {
+            user_name: None,
+            affection: 0.35,
+            mood: Mood::Neutral,
+            history: Vec::new(),
+        }
+    }
+}
+
 pub struct Partner {
     pub language: Language,
     mood: Mood,
@@ -134,7 +160,10 @@ pub struct Partner {
 
 impl Partner {
     pub fn new(now: f32) -> Self {
-        let language = Language::from_env();
+        Self::new_with_language(now, Language::from_env())
+    }
+
+    pub fn new_with_language(now: f32, language: Language) -> Self {
         let llm = std::env::var("RP_LLM_KEY")
             .ok()
             .or_else(|| std::env::var("OPENAI_API_KEY").ok())
@@ -183,6 +212,60 @@ impl Partner {
 
     pub fn online(&self) -> bool {
         self.llm.is_some()
+    }
+
+    /// Capture only what should survive a restart. History is capped again on
+    /// restore so a hand-edited config cannot grow it without bound.
+    pub fn snapshot(&self) -> PartnerSnapshot {
+        let start = self.history.len().saturating_sub(12);
+        PartnerSnapshot {
+            user_name: self.user_name.clone(),
+            affection: self.affection,
+            mood: self.mood,
+            history: self.history[start..].to_vec(),
+        }
+    }
+
+    pub fn restore(&mut self, snapshot: &PartnerSnapshot, now: f32) {
+        self.affection = if snapshot.affection.is_finite() {
+            snapshot.affection.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        self.mood = snapshot.mood;
+        // A restored mood gets a little time on screen before cooling down.
+        self.mood_until = now + 90.0;
+        self.user_name = snapshot
+            .user_name
+            .as_deref()
+            .map(|name| name.trim().chars().take(40).collect::<String>())
+            .filter(|name| !name.is_empty());
+        self.history = snapshot
+            .history
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(|(from_user, text)| {
+                (
+                    *from_user,
+                    text.trim().chars().take(280).collect::<String>(),
+                )
+            })
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        self.last_user_message = self
+            .history
+            .iter()
+            .rev()
+            .find(|(from_user, _)| *from_user)
+            .map(|(_, text)| text.clone());
+        tracing::debug!(
+            affection = self.affection,
+            mood = ?self.mood,
+            history = self.history.len(),
+            "partner memory restored"
+        );
     }
 
     pub fn toggle_language(&mut self) {
@@ -955,6 +1038,50 @@ mod tests {
     fn speech_fades_out() {
         let partner = Partner::new(0.0);
         assert!(partner.speech(100.0).is_none());
+    }
+
+    #[test]
+    fn default_snapshot_keeps_starting_affection() {
+        assert!((PartnerSnapshot::default().affection - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snapshot_restores_name_mood_and_history() {
+        let mut partner = Partner::new(0.0);
+        partner.chat(1.0, "namaku Nao");
+        partner.affection = 0.81;
+        partner.mood = Mood::Happy;
+        let snapshot = partner.snapshot();
+        assert_eq!(snapshot.user_name.as_deref(), Some("Nao"));
+        assert!(snapshot.history.iter().any(|(from_user, _)| *from_user));
+
+        let mut restored = Partner::new(0.0);
+        restored.restore(&snapshot, 10.0);
+        assert_eq!(restored.user_name.as_deref(), Some("Nao"));
+        assert!((restored.affection - 0.81).abs() < 1e-6);
+        assert_eq!(restored.mood, Mood::Happy);
+        assert_eq!(restored.mood_until, 100.0);
+        assert_eq!(restored.history, snapshot.history);
+        assert_eq!(restored.last_user_message.as_deref(), Some("namaku Nao"));
+        assert_eq!(restored.snapshot(), snapshot);
+    }
+
+    #[test]
+    fn restore_sanitizes_bad_values() {
+        let mut partner = Partner::new(0.0);
+        let snapshot = PartnerSnapshot {
+            user_name: Some("   ".to_owned()),
+            affection: f32::NAN,
+            mood: Mood::Neutral,
+            history: (0..20)
+                .map(|index| (true, format!("pesan {index}")))
+                .collect(),
+        };
+        partner.restore(&snapshot, 0.0);
+        assert!(partner.user_name.is_none());
+        assert!((partner.affection - 0.35).abs() < 1e-6);
+        assert_eq!(partner.history.len(), 12);
+        assert_eq!(partner.history.last().unwrap().1, "pesan 19");
     }
 
     #[test]

@@ -51,13 +51,15 @@ pub enum SettingsItem {
     Language,
     Autonomy,
     Perch,
+    Autostart,
     Close,
 }
 
-pub const SETTINGS_ITEMS: [SettingsItem; 4] = [
+pub const SETTINGS_ITEMS: [SettingsItem; 5] = [
     SettingsItem::Language,
     SettingsItem::Autonomy,
     SettingsItem::Perch,
+    SettingsItem::Autostart,
     SettingsItem::Close,
 ];
 
@@ -89,6 +91,7 @@ pub struct UiState {
     pub chat: Option<ChatState>,
     pub autonomy: bool,
     pub perch: bool,
+    pub autostart: bool,
     pub llm_online: bool,
 }
 
@@ -668,6 +671,15 @@ fn draw_settings(
                 },
                 state.perch,
             ),
+            SettingsItem::Autostart => (
+                state.language.pick("Mulai otomatis", "Start at login"),
+                if state.autostart {
+                    state.language.pick("Aktif", "On").to_owned()
+                } else {
+                    state.language.pick("Mati", "Off").to_owned()
+                },
+                state.autostart,
+            ),
             SettingsItem::Close => unreachable!(),
         };
         push_text(
@@ -821,6 +833,21 @@ mod tests {
         let rect = menu_rect(anchor, 640, 640);
         let item = menu_item_at(rect.x + 20.0, rect.y + MENU_PAD + 10.0, anchor, 640, 640);
         assert_eq!(item, Some(MenuItem::Chat));
+    }
+
+    #[test]
+    fn settings_hit_test_reaches_autostart_and_close() {
+        let rect = settings_rect(640, 640);
+        let autostart_y = rect.y + SETTINGS_HEADER + 3.0 * SETTINGS_ROW + 10.0;
+        assert_eq!(
+            settings_item_at(rect.x + 20.0, autostart_y, 640, 640),
+            Some(SettingsItem::Autostart)
+        );
+        let close_y = rect.y + SETTINGS_HEADER + 4.0 * SETTINGS_ROW + 10.0;
+        assert_eq!(
+            settings_item_at(rect.x + 20.0, close_y, 640, 640),
+            Some(SettingsItem::Close)
+        );
     }
 
     #[test]

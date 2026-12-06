@@ -5,15 +5,16 @@ desktop pet, dibangun dengan **Rust**. Karakter 3D dirender dari model hasil exp
 Blender (glTF/GLB), dengan partner brain lokal, LLM opsional, dan rencana dukungan
 suara.
 
-> Status: **Milestone 7 (partner otonom & ekspresi) selesai** — overlay transparan,
+> Status: **Milestone 8 (fondasi harian) selesai** — overlay transparan,
 > model Aemeath HQ dengan material PBR (normal/metallic-roughness/occlusion),
 > supersampling 2×, animasi idle + **clip eksternal hasil retargeting** (wave,
 > dance, walk) dengan fallback prosedural, **ekspresi wajah berbasis bone + decal**
 > (senyum, kaget, sedih, marah, sayang, berpikir), **partner brain lokal** dengan
 > mood/affection/ingatan nama dan **LLM opsional** (OpenAI-compatible), chat
 > bilingual, UI pengaturan, otonomi yang bisa **berjalan keliling layar**, kepala
-> mengikuti kursor **di seluruh desktop**, click-through, window-perch, dan overlay
-> otomatis tersembunyi saat fullscreen. Voice masih menyusul.
+> mengikuti kursor **di seluruh desktop**, click-through, window-perch, overlay
+> otomatis tersembunyi saat fullscreen, serta **persistensi, tray icon, autostart,
+> dan single-instance** untuk pemakaian sehari-hari. Voice masih menyusul.
 
 ## Fitur yang direncanakan
 
@@ -26,7 +27,7 @@ suara.
 - [x] Supersampling 2× + tone mapping untuk tepi dan pencahayaan lebih halus
 - [x] Kepala mengikuti posisi kursor di seluruh desktop (global head tracking)
 - [x] Interaksi partner: klik = pet, double-click = chat, klik kanan = menu
-- [x] Panel pengaturan: bahasa, otonomi, window-perch, status AI
+- [x] Panel pengaturan: bahasa, otonomi, window-perch, autostart, status AI
 - [x] Partner brain lokal: mood, affection, ingatan nama, obrolan kontekstual
 - [x] LLM opsional lewat endpoint OpenAI-compatible (aktif jika API key di-set)
 - [x] Click-through: area transparan meneruskan klik ke app di belakang
@@ -34,8 +35,11 @@ suara.
 - [x] Overlay tersembunyi otomatis saat app fullscreen aktif
 - [x] Window-perch: karakter berdiri di atas window aktif, mengikuti posisi window,
       dengan skala otomatis agar muat
+- [x] Persistensi pengaturan, posisi bebas, dan memori partner antar restart
+- [x] Tray icon: tampilkan/sembunyikan, pengaturan, dan keluar
+- [x] Autostart saat login (Windows `Run` key / Linux `.desktop`)
+- [x] Single-instance: hanya satu karakter yang berjalan
 - [ ] Karakter 2D (sprite sheet)
-- [ ] Persistensi pengaturan antar restart
 - [ ] Suara via cloud (mic → STT → AI → TTS)
 
 ## Prasyarat
@@ -78,6 +82,8 @@ cargo run --release
   di desktop (global head tracking via Win32 `GetCursorPos`).
 - **Area transparan** — klik meneruskan ke app di belakang (click-through).
 - **F12** — simpan screenshot surface ke `screenshots/` (BMP, latar gelap).
+- **Tray icon** — klik kiri untuk tampilkan/sembunyikan overlay; klik kanan untuk
+  menu Tampilkan/Sembunyikan, Pengaturan, dan Keluar. Tersedia di Windows.
 
 ## Wajah & ekspresi
 
@@ -156,6 +162,28 @@ Karakter bisa berdiri di atas window yang sedang aktif:
   saat perch dimatikan.
 - Multi-monitor: posisi karakter dijepit agar tetap terlihat di monitor window.
 
+## Persistensi, autostart & single-instance
+
+State harian disimpan otomatis saat pengaturan berubah, setelah drag/jalan selesai,
+dan saat aplikasi keluar:
+
+- **Lokasi config** — Windows: `%APPDATA%\RustPartner\config.json`; Linux:
+  `${XDG_CONFIG_HOME:-~/.config}/rustpartner/config.json`. Override dengan
+  `RP_CONFIG=/path/config.json`.
+- **Yang disimpan** — bahasa, otonomi, window-perch, posisi bebas (bukan posisi
+  perch), nama user, affection, mood, dan 12 entri terakhir percakapan.
+- **Bukan yang disimpan** — speech bubble yang sedang tampil, request LLM yang
+  masih berjalan, dan posisi saat sedang menempel di window.
+- **Autostart** — toggle **Mulai otomatis** di Pengaturan. Windows memakai
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; Linux menulis
+  `~/.config/autostart/rustpartner.desktop`. State dibaca dari OS, bukan dari
+  config, sehingga tetap sinkron bila diubah lewat sistem.
+- **Single-instance** — proses kedua keluar dengan log peringatan. Lock file
+  (`instance.lock`) berada di folder config yang sama.
+- **Posisi off-screen** — posisi tersimpan hanya dipakai bila overlay masih
+  beririsan dengan monitor yang tersedia; kalau monitor dilepas, karakter kembali
+  ke posisi default.
+
 ## Environment variables
 
 Variabel lingkungan untuk konfigurasi dan diagnostik:
@@ -173,15 +201,16 @@ Variabel lingkungan untuk konfigurasi dan diagnostik:
 | `RP_EXPRESSION_AMOUNT` | Kekuatan ekspresi `0..1` (default `1`). |
 | `RP_SPEECH` | Tampilkan teks speech bubble tertentu saat start. |
 | `RP_CAMERA` | `face` untuk kamera close-up wajah (diagnostik ekspresi). |
-| `RP_LANG` | `en` untuk mulai dalam bahasa Inggris; default Indonesia. |
+| `RP_LANG` | `en` untuk mulai dalam bahasa Inggris; default mengikuti config. |
+| `RP_CONFIG` | Path config alternatif (berguna untuk test/diagnostik). |
 | `RP_MENU` | Buka menu konteks saat start (diagnostik tampilan). |
 | `RP_SETTINGS` | Buka panel pengaturan saat start. |
 | `RP_CHAT` / `RP_CHAT_TEXT` | Buka chat saat start, opsional dengan teks awal. |
-| `RP_AUTONOMY` | `1`/`on` paksa aktif, `0`/`off` paksa mati. Default: aktif kecuali ada variabel diagnostik. |
+| `RP_AUTONOMY` | `1`/`on` paksa aktif, `0`/`off` paksa mati. Default: nilai tersimpan; diagnostik mematikan otonomi. |
 | `RP_AUTONOMY_FAST` | Interval pendek (2–4 s) untuk testing otonomi dan jalan. |
 | `RP_EXIT_AFTER` | Keluar otomatis setelah N detik (diagnostik/capture). |
 | `RP_NO_HIDE_FULLSCREEN` | Jangan sembunyikan overlay saat fullscreen. |
-| `RP_PERCH` | `1`/`on` untuk mengaktifkan window-perch saat start. |
+| `RP_PERCH` | `1`/`on` untuk mengaktifkan window-perch saat start; default mengikuti config. |
 | `RP_DEBUG_CONTEXT` | Log foreground window info setiap berubah. |
 | `RP_LLM_KEY` / `OPENAI_API_KEY` | API key untuk mengaktifkan LLM opsional. |
 | `RP_LLM_URL` | Endpoint chat completions (default OpenAI). |
@@ -239,9 +268,13 @@ brain dan scheduler otonomi.
 
 ```
 src/
-├── main.rs          # entry point, RP_LOG, module declarations
+├── main.rs          # entry point, logging, single-instance guard, module declarations
 ├── app.rs           # state + ApplicationHandler: interaksi, chat, drag, perch, jalan, autonomy
-├── partner.rs       # partner brain: mood, affection, balasan lokal, LLM async + tests
+├── config.rs        # config JSON atomik + path platform + tests
+├── instance.rs      # single-instance file lock + tests
+├── autostart.rs     # Windows Run key / Linux .desktop + tests
+├── tray.rs          # tray icon Windows: show/hide, settings, quit
+├── partner.rs       # partner brain: mood, affection, memori, balasan lokal, LLM async + tests
 ├── i18n.rs          # helper bahasa Indonesia/Inggris
 ├── platform.rs      # Win32 helpers: cursor, click-through, idle, foreground, fullscreen, window rect
 ├── autonomy.rs      # rule-based behavior scheduler + walk decisions + tests

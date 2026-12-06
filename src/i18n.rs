@@ -1,7 +1,10 @@
 //! Tiny bilingual string helper. The partner speaks Indonesian by default and
 //! can switch to English from the settings panel.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
     #[default]
     Indonesian,
@@ -10,9 +13,15 @@ pub enum Language {
 
 impl Language {
     pub fn from_env() -> Self {
+        Self::env_override().unwrap_or_default()
+    }
+
+    /// Explicit `RP_LANG` diagnostic override, if one was provided.
+    pub fn env_override() -> Option<Self> {
         match std::env::var("RP_LANG").as_deref() {
-            Ok("en") | Ok("EN") | Ok("english") => Self::English,
-            _ => Self::Indonesian,
+            Ok("en") | Ok("EN") | Ok("english") => Some(Self::English),
+            Ok("id") | Ok("ID") | Ok("indonesian") => Some(Self::Indonesian),
+            _ => None,
         }
     }
 

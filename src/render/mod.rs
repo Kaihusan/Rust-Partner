@@ -1040,9 +1040,16 @@ impl Renderer {
         self.ui.chat = text.map(|text| ui::ChatState { text, caret });
     }
 
-    pub fn set_ui_status(&mut self, autonomy: bool, perch: bool, llm_online: bool) {
+    pub fn set_ui_status(
+        &mut self,
+        autonomy: bool,
+        perch: bool,
+        autostart: bool,
+        llm_online: bool,
+    ) {
         self.ui.autonomy = autonomy;
         self.ui.perch = perch;
+        self.ui.autostart = autostart;
         self.ui.llm_online = llm_online;
     }
 

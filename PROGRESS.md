@@ -364,11 +364,96 @@ src/
     └── blit.wgsl        # fullscreen SSAA blit + UI compositing
 ```
 
+## Milestone 8 (Fondasi Harian) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Persistensi config | `src/config.rs` | JSON atomik (temp + rename), path `%APPDATA%\RustPartner` / `$XDG_CONFIG_HOME/rustpartner`, override `RP_CONFIG`, toleran BOM, fallback ke default bila file rusak. |
+| Memori partner | `src/partner.rs` | `PartnerSnapshot` menyimpan nama user, affection, mood, dan 12 entri history. Speech yang sedang tampil dan request LLM tidak disimpan. |
+| Window position | `src/app.rs` | Posisi bebas disimpan setelah drag/jalan selesai dan saat keluar; tidak menyimpan posisi perch. Posisi divalidasi terhadap monitor yang masih terpasang. |
+| Single-instance | `src/instance.rs`, `src/main.rs` | Exclusive file lock lintas platform (`fs2`). Proses kedua keluar dengan warning; lock file berada di folder config yang sama. |
+| Autostart | `src/autostart.rs` | Windows `HKCU\...\Run` (nilai `RustPartner`), Linux `~/.config/autostart/rustpartner.desktop`. State dibaca dari OS, path executable di-refresh saat start. |
+| Tray icon | `src/tray.rs` | Ikon wajah digambar runtime; klik kiri show/hide, klik kanan menu Show/Hide, Settings, Quit. Label mengikuti bahasa aktif. Windows-only; platform lain tetap memakai menu konteks. |
+| Settings | `src/render/ui.rs`, `src/app.rs` | Baris **Mulai otomatis** ditambahkan; toggle langsung menulis/menghapus entri startup OS. |
+| Save on exit | `src/app.rs` | Close, Esc, Quit menu, tray Quit, dan render failure menyimpan config sebelum keluar. |
+
+### Pelajaran teknis
+
+1. **Autostart sebaiknya dimiliki OS, bukan diduplikasi di config.**
+   Menyimpan boolean kedua di JSON menimbulkan konflik saat user mengubah startup
+   lewat OS. Settings membaca `is_enabled()` dari registry/desktop file; saat aktif,
+   path executable di-refresh setiap start agar tetap benar setelah app dipindah.
+
+2. **Atomic write butuh rename yang menimpa file lama.**
+   `std::fs::rename` di Windows memakai `MOVEFILE_REPLACE_EXISTING`, jadi temp file
+   bisa langsung menggantikan config lama. `sync_all()` sebelum rename mengurangi
+   risiko file kosong saat crash.
+
+3. **Config yang diedit manual bisa ber-BOM.**
+   PowerShell `Set-Content -Encoding utf8` menulis BOM; `serde_json` menolaknya.
+   Loader sekarang membuang `U+FEFF` sebelum parsing dan mencatat error chain
+   (`{err:#}`) agar masalah config mudah didiagnosis.
+
+4. **Posisi perch tidak boleh ikut disimpan.**
+   Saat menempel di window, posisi overlay adalah hasil perhitungan perch. Yang
+   disimpan hanya `free_position`, supaya restart tidak membuka karakter melayang
+   di tengah layar tanpa window perch.
+
+5. **File lock lebih sederhana daripada named mutex + flock terpisah.**
+   `fs2::try_lock_exclusive` memberi perilaku yang sama di Windows dan Linux.
+   Lock file sengaja tidak dihapus saat exit; OS melepas lock saat proses berakhir,
+   sehingga tidak ada race antara membuka dan menghapus file.
+
+6. **Menu tray perlu message pump milik event loop.**
+   `tray-icon` membuat window tersembunyi dan mengirim event lewat channel. Poll
+   `MenuEvent::receiver()`/`TrayIconEvent::receiver()` di `about_to_wait` cukup,
+   tanpa thread tambahan. Menu-on-left-click dimatikan agar klik kiri bisa
+   show/hide dan klik kanan membuka menu.
+
+### Validasi yang sudah dilakukan
+
+- ✓ `cargo fmt`, `cargo check --all-targets` clean
+- ✓ `cargo test` — 34 tests pass (config round-trip/BOM/corrupt, instance lock,
+  registry autostart round-trip, partner snapshot, UI settings hit-test)
+- ✓ Capture panel Pengaturan ID/EN: baris **Mulai otomatis** / **Start at login**
+  tampil dan toggle terbaca
+- ✓ Persistensi end-to-end: config `window: [350,240]`, bahasa Inggris, nama "Nao",
+  affection 0.66, mood Happy, dan 2 history dimuat lalu ditulis kembali dengan benar
+- ✓ Config baru: affection awal 0.35 (bukan 0), posisi `[200,160]`
+- ✓ Single-instance: proses kedua exit 0 dan log
+  `another RustPartner instance is already running`
+- ✓ Tray: log `tray icon ready`; ikon dibuat tanpa error
+- ✓ Autostart end-to-end via klik UI: registry value
+  `"D:\it\rustpartner\target\debug\rustpartner.exe"` dibuat, lalu dihapus saat
+  toggle dimatikan
+- ✓ Semua run memakai `RP_CONFIG` di folder temp agar config user tidak tersentuh
+
+### Struktur file
+
+```
+src/
+├── main.rs          # entry point, logging, single-instance guard
+├── app.rs           # state, interaksi, tray commands, save/quit hooks
+├── config.rs        # config JSON atomik + tests
+├── instance.rs      # single-instance file lock + tests
+├── autostart.rs     # Windows Run key / Linux .desktop + tests
+├── tray.rs          # tray icon Windows
+├── partner.rs       # partner brain + snapshot/restore + tests
+├── i18n.rs          # helper bahasa Indonesia/Inggris
+├── platform.rs      # Win32 helpers
+├── autonomy.rs      # rule-based behavior scheduler + tests
+├── perch.rs         # perch placement math + tests
+└── render/          # renderer, UI, ekspresi, retargeting
+```
+
 ## Next Steps
 
 - [ ] Library animasi lebih luas (idle variation, emote, duduk) + pemilihan clip per model
 - [ ] Auto-mapping bone untuk rig target non-Bip001
-- [ ] Persistensi pengaturan (bahasa, otonomi, perch) antar restart
+- [ ] Tray icon untuk Linux (butuh dependensi tray/AppIndicator)
+- [ ] Pilihan "mulai tersembunyi di tray" dan posisi tray yang lebih kaya
 - [ ] Vision / screen awareness via LLM
 - [ ] Screen control (synthetic input) — harus ada permission system
 - [ ] Karakter 2D (sprite sheet) sebagai alternatif render mode

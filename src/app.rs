@@ -12,10 +12,14 @@ use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId};
 
 use crate::autonomy::{ACTION_IDLE, ACTION_WALK, Autonomy, Context as AutonomyContext, Decision};
+use crate::autostart;
+use crate::config::Config;
+use crate::i18n::Language;
 use crate::partner::{Context as PartnerContext, Partner};
 use crate::perch;
 use crate::platform;
 use crate::render::{RenderStatus, Renderer, ui};
+use crate::tray::{self, Tray};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum UiMode {
@@ -78,6 +82,10 @@ pub struct App {
     perch_hotkey_down: bool,
     free_position: Option<PhysicalPosition<i32>>,
     exit_after: Option<f32>,
+    config: Config,
+    autostart_enabled: bool,
+    tray: Option<Tray>,
+    window_visible: bool,
 }
 
 impl Default for App {
@@ -130,6 +138,10 @@ impl Default for App {
             perch_hotkey_down: false,
             free_position: None,
             exit_after: None,
+            config: Config::default(),
+            autostart_enabled: false,
+            tray: None,
+            window_visible: true,
         }
     }
 }
@@ -161,6 +173,25 @@ fn parse_gaze(value: &str) -> Option<Vec2> {
     let x = x.trim().parse::<f32>().ok()?;
     let y = y.trim().parse::<f32>().ok()?;
     Some(Vec2::new(x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)))
+}
+
+/// Keep a saved position only when the overlay still overlaps a monitor, so
+/// unplugging a display cannot strand the partner off-screen.
+fn position_on_screen(window: &Window, position: PhysicalPosition<i32>) -> bool {
+    let size = window.outer_size();
+    let left = position.x;
+    let top = position.y;
+    let right = left + size.width as i32;
+    let bottom = top + size.height as i32;
+    window.available_monitors().any(|monitor| {
+        let origin = monitor.position();
+        let size = monitor.size();
+        let m_left = origin.x;
+        let m_top = origin.y;
+        let m_right = m_left + size.width as i32;
+        let m_bottom = m_top + size.height as i32;
+        left < m_right && right > m_left && top < m_bottom && bottom > m_top
+    })
 }
 
 impl App {
@@ -249,6 +280,10 @@ impl App {
             ui::SettingsItem::Language => {
                 self.partner.toggle_language();
                 self.partner.language_changed(now);
+                if let Some(tray) = &self.tray {
+                    tray.set_language(self.partner.language);
+                }
+                self.save_config();
             }
             ui::SettingsItem::Autonomy => {
                 let enabled = !self.autonomy.enabled();
@@ -256,8 +291,22 @@ impl App {
                 if !enabled {
                     self.finish_walk(now);
                 }
+                self.save_config();
             }
             ui::SettingsItem::Perch => self.toggle_perch(now),
+            ui::SettingsItem::Autostart => {
+                let desired = !self.autostart_enabled;
+                match autostart::set_enabled(desired) {
+                    Ok(()) => {
+                        self.autostart_enabled = autostart::is_enabled();
+                        tracing::info!(enabled = self.autostart_enabled, "autostart changed");
+                    }
+                    Err(err) => {
+                        self.autostart_enabled = autostart::is_enabled();
+                        tracing::warn!("failed to change autostart: {err:#}");
+                    }
+                }
+            }
             ui::SettingsItem::Close => self.close_ui(now),
         }
         self.push_ui(now);
@@ -309,7 +358,66 @@ impl App {
         renderer.set_menu(menu, menu_hover);
         renderer.set_settings(settings, settings_hover);
         renderer.set_chat(chat_text, caret);
-        renderer.set_ui_status(autonomy, perch, online);
+        renderer.set_ui_status(autonomy, perch, self.autostart_enabled, online);
+    }
+
+    fn save_config(&mut self) {
+        self.config.language = self.partner.language;
+        self.config.autonomy = self.autonomy.enabled();
+        self.config.perch = self.perch_enabled;
+        self.config.partner = self.partner.snapshot();
+        if let Some(position) = self.free_position {
+            self.config.window = Some([position.x, position.y]);
+        }
+        if let Err(err) = self.config.save() {
+            tracing::warn!("failed to save config: {err:#}");
+        }
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.save_config();
+        event_loop.exit();
+    }
+
+    fn set_window_visible(&mut self, visible: bool, now: f32) {
+        if self.window_visible == visible {
+            return;
+        }
+        if !visible {
+            self.finish_walk(now);
+            if self.ui_open() {
+                self.close_ui(now);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.set_visible(visible);
+        }
+        self.window_visible = visible;
+        if !visible {
+            self.last_cursor = None;
+            self.pointer_client = None;
+        }
+        tracing::info!(visible, "overlay visibility changed from tray");
+    }
+
+    /// Poll the tray once per frame. Returns `true` when the app should exit.
+    fn poll_tray(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(command) = self.tray.as_ref().and_then(Tray::poll) else {
+            return false;
+        };
+        let now = self.elapsed().unwrap_or(0.0);
+        match command {
+            tray::Command::Toggle => self.set_window_visible(!self.window_visible, now),
+            tray::Command::Settings => {
+                self.set_window_visible(true, now);
+                self.open_settings(now);
+            }
+            tray::Command::Quit => {
+                self.quit(event_loop);
+                return true;
+            }
+        }
+        false
     }
 
     /// Stop following the active window. `restore_free` puts the overlay back
@@ -327,7 +435,7 @@ impl App {
             renderer.set_perch(false, 1.0);
         }
         if restore_free && let (Some(window), Some(position)) = (&self.window, self.free_position) {
-            let _ = window.set_outer_position(position);
+            window.set_outer_position(position);
         }
         if was_enabled {
             tracing::info!(restore_free, "perch disabled");
@@ -348,7 +456,7 @@ impl App {
             renderer.set_perch(false, 1.0);
         }
         if let Some(free) = self.free_position {
-            let _ = window.set_outer_position(free);
+            window.set_outer_position(free);
         }
         tracing::debug!("perch suspended");
     }
@@ -356,6 +464,7 @@ impl App {
     fn toggle_perch(&mut self, now: f32) {
         if self.perch_enabled {
             self.disable_perch(true);
+            self.save_config();
             self.push_ui(now);
             return;
         }
@@ -369,6 +478,7 @@ impl App {
         self.perch_target = None;
         self.perch_hwnd = None;
         tracing::info!("perch enabled");
+        self.save_config();
         self.push_ui(now);
     }
 
@@ -437,7 +547,7 @@ impl App {
             // A new active window: snap instead of gliding across the desktop.
             self.perch_hwnd = Some(hwnd);
             self.perch_position = Some((target.x, target.y));
-            let _ = window.set_outer_position(PhysicalPosition::new(
+            window.set_outer_position(PhysicalPosition::new(
                 target.x.round() as i32,
                 target.y.round() as i32,
             ));
@@ -458,7 +568,7 @@ impl App {
                 .ok()
                 .map(|position| (position.x, position.y));
             if current_position != Some((x, y)) {
-                let _ = window.set_outer_position(PhysicalPosition::new(x, y));
+                window.set_outer_position(PhysicalPosition::new(x, y));
             }
         }
         if let Some(renderer) = &mut self.renderer {
@@ -530,6 +640,7 @@ impl App {
                 .window
                 .as_ref()
                 .and_then(|window| window.outer_position().ok());
+            self.save_config();
             self.autonomy.defer(now, 4.0);
         }
     }
@@ -581,7 +692,7 @@ impl App {
         let next = (position.x as f64 + whole).round() as i32;
         let clamped = next.clamp(min, max);
         if clamped != position.x {
-            let _ = window.set_outer_position(PhysicalPosition::new(clamped, position.y));
+            window.set_outer_position(PhysicalPosition::new(clamped, position.y));
         }
         if clamped <= min || clamped >= max {
             self.finish_walk(now);
@@ -699,7 +810,7 @@ impl App {
             if fullscreen != self.fullscreen_active {
                 self.fullscreen_active = fullscreen;
                 if !self.keep_on_fullscreen {
-                    let _ = window.set_visible(!fullscreen);
+                    window.set_visible(!fullscreen);
                     if fullscreen {
                         self.last_cursor = None;
                     }
@@ -724,7 +835,8 @@ impl App {
             }
         }
 
-        let busy = self.ui_open() || self.dragging || self.fullscreen_active;
+        let busy =
+            self.ui_open() || self.dragging || self.fullscreen_active || !self.window_visible;
         let foreground_process = self.foreground.as_ref().map(|f| f.process.clone());
         self.partner.tick(PartnerContext {
             now,
@@ -745,7 +857,10 @@ impl App {
                     current_action: self.current_action,
                     ui_open: self.ui_open(),
                     dragging: self.dragging,
-                    can_walk: !self.perch_enabled && !self.ui_open() && !self.dragging,
+                    can_walk: !self.perch_enabled
+                        && !self.ui_open()
+                        && !self.dragging
+                        && self.window_visible,
                     pointer,
                     idle_seconds: self.idle_seconds,
                     foreground,
@@ -766,6 +881,10 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+
+        // Read persisted state before the window appears. Env diagnostics still
+        // win for the current run, but normal startup follows the config file.
+        let config = Config::load();
 
         let attributes = Window::default_attributes()
             .with_title("RustPartner")
@@ -793,6 +912,12 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+
+        if let Some([x, y]) = config.window
+            && position_on_screen(&window, PhysicalPosition::new(x, y))
+        {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
 
         let model_path = std::env::var("RP_MODEL")
             .map(std::path::PathBuf::from)
@@ -828,14 +953,17 @@ impl ApplicationHandler for App {
                 let autonomy_enabled = match std::env::var("RP_AUTONOMY").as_deref() {
                     Ok("0") | Ok("off") => false,
                     Ok("1") | Ok("on") => true,
-                    _ => !diagnostics,
+                    _ => !diagnostics && config.autonomy,
                 };
                 let autonomy_fast = std::env::var_os("RP_AUTONOMY_FAST").is_some();
                 self.autonomy = Autonomy::new(autonomy_enabled, autonomy_fast);
                 self.keep_on_fullscreen = std::env::var_os("RP_NO_HIDE_FULLSCREEN").is_some();
                 self.debug_context = std::env::var_os("RP_DEBUG_CONTEXT").is_some();
-                self.perch_enabled =
-                    matches!(std::env::var("RP_PERCH").as_deref(), Ok("1") | Ok("on"));
+                self.perch_enabled = match std::env::var("RP_PERCH").as_deref() {
+                    Ok("0") | Ok("off") => false,
+                    Ok("1") | Ok("on") => true,
+                    _ => config.perch,
+                };
                 self.exit_after = std::env::var("RP_EXIT_AFTER")
                     .ok()
                     .and_then(|value| value.parse::<f32>().ok());
@@ -847,7 +975,18 @@ impl ApplicationHandler for App {
                 self.capture_dir = capture_dir;
                 self.speech_override = std::env::var("RP_SPEECH").ok();
                 self.expression_override = std::env::var_os("RP_EXPRESSION").is_some();
-                self.partner = Partner::new(0.0);
+                let language = Language::env_override().unwrap_or(config.language);
+                self.partner = Partner::new_with_language(0.0, language);
+                self.partner.restore(&config.partner, 0.0);
+                self.autostart_enabled = autostart::is_enabled();
+                if self.autostart_enabled
+                    && let Err(err) = autostart::set_enabled(true)
+                {
+                    // Refresh the command in case the executable moved.
+                    tracing::warn!("failed to refresh autostart entry: {err:#}");
+                }
+                self.config = config;
+                self.tray = Tray::new(self.partner.language);
                 self.animation_started = Some(Instant::now());
                 self.next_capture_at = 1.2;
                 self.capture_index = 0;
@@ -892,7 +1031,7 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
@@ -948,7 +1087,7 @@ impl ApplicationHandler for App {
                         if self.ui_open() {
                             self.close_ui(now);
                         } else {
-                            event_loop.exit();
+                            self.quit(event_loop);
                         }
                     }
                     Key::Named(NamedKey::Enter) if !self.ui_open() => {
@@ -1087,7 +1226,7 @@ impl ApplicationHandler for App {
             } => {
                 let now = self.elapsed().unwrap_or(0.0);
                 if self.on_left_button(state == ElementState::Pressed, now) {
-                    event_loop.exit();
+                    self.quit(event_loop);
                 }
             }
             WindowEvent::MouseInput {
@@ -1128,7 +1267,7 @@ impl ApplicationHandler for App {
                             renderer.resize(size.width, size.height);
                         }
                     }
-                    RenderStatus::Failed => event_loop.exit(),
+                    RenderStatus::Failed => self.quit(event_loop),
                 }
             }
             _ => {}
@@ -1142,7 +1281,10 @@ impl ApplicationHandler for App {
         if let (Some(limit), Some(now)) = (self.exit_after, self.elapsed())
             && now >= limit
         {
-            event_loop.exit();
+            self.quit(event_loop);
+            return;
+        }
+        if self.poll_tray(event_loop) {
             return;
         }
         self.tick();
@@ -1257,6 +1399,7 @@ impl App {
                 // Remember the dragged spot as the free position so toggling
                 // perch off later returns here.
                 self.free_position = window.outer_position().ok();
+                self.save_config();
             } else {
                 let double_click = self.last_character_click.is_some_and(|(last, x, y)| {
                     now - last < 0.38
