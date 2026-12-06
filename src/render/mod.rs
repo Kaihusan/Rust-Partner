@@ -54,12 +54,15 @@ struct ModelUniform {
     material: [f32; 4],
     /// emissive rgb, texture flag bits.
     emissive: [f32; 4],
-    /// normal scale, occlusion strength, unused.
+    /// normal scale, occlusion strength, unused, eye primitive flag.
     params: [f32; 4],
     /// Expression decal: layer a, layer b, blend, strength.
     expression: [f32; 4],
     /// Expression decal rectangle in face UV space: u0, v0, u1, v1.
     decal_rect: [f32; 4],
+    /// Eye centre in model space: x = distance from the centre line, y = height.
+    /// Only used by the eye primitive (see params.w).
+    eye: [f32; 4],
 }
 
 const MAX_JOINTS: usize = 512;
@@ -79,6 +82,37 @@ const WALK_YAW_LEFT: f32 = -1.57;
 const PREFERRED_SSAA_FACTOR: u32 = 2;
 const MAX_SCENE_PIXELS: u64 = 4096 * 4096;
 
+/// Eyelid closure over a blink, `elapsed` seconds after it starts.
+fn blink_curve(elapsed: f32) -> f32 {
+    const CLOSE: f32 = 0.085;
+    const HOLD: f32 = 0.045;
+    const OPEN: f32 = 0.17;
+    fn smooth(p: f32) -> f32 {
+        let p = p.clamp(0.0, 1.0);
+        p * p * (3.0 - 2.0 * p)
+    }
+    if elapsed <= 0.0 {
+        0.0
+    } else if elapsed < CLOSE {
+        smooth(elapsed / CLOSE)
+    } else if elapsed < CLOSE + HOLD {
+        1.0
+    } else if elapsed < CLOSE + HOLD + OPEN {
+        1.0 - smooth((elapsed - CLOSE - HOLD) / OPEN)
+    } else {
+        0.0
+    }
+}
+
+/// Mouth openness while a speech bubble is visible. Two incommensurate
+/// frequencies read as syllables; a slower gate adds phrase-level emphasis.
+fn speech_open(t: f32) -> f32 {
+    let fast = (t * 22.0).sin() * 0.5 + 0.5;
+    let slow = (t * 11.0 + 1.7).sin() * 0.5 + 0.5;
+    let gate = 0.35 + 0.65 * ((t * 1.7).sin() * 0.5 + 0.5);
+    ((0.18 + 0.60 * fast * slow) * gate).clamp(0.0, 0.78)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct JointMatrix([[f32; 4]; 4]);
@@ -95,6 +129,8 @@ struct GpuPrimitive {
     params: [f32; 4],
     alpha_mode: AlphaMode,
     is_face: bool,
+    is_eye: bool,
+    eye_center: [f32; 2],
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -142,6 +178,7 @@ pub struct Renderer {
     transition_start: f32,
     pointer: Option<Vec2>,
     pointer_smooth: Vec2,
+    speech_amount: f32,
     opacity: f32,
     perch_scale: f32,
     expression: Expression,
@@ -154,6 +191,11 @@ pub struct Renderer {
     /// clip does not look like sideways sliding.
     body_yaw: f32,
     last_render_at: Option<f32>,
+    blink_started: f32,
+    blink_next_at: f32,
+    blink_again_at: Option<f32>,
+    blink_seed: u32,
+    blink_override: Option<f32>,
     ui: ui::UiState,
     screenshot_path: Option<std::path::PathBuf>,
 }
@@ -820,13 +862,19 @@ impl Renderer {
                 base_color: primitive.base_color_factor,
                 material: primitive.material,
                 emissive: primitive.emissive,
-                params: primitive.params,
+                params: [
+                    primitive.params[0],
+                    primitive.params[1],
+                    0.0,
+                    if primitive.is_eye { 1.0 } else { 0.0 },
+                ],
                 expression: [0.0; 4],
                 decal_rect: if primitive.is_face {
                     FACE_DECAL_RECT
                 } else {
                     [0.0; 4]
                 },
+                eye: [primitive.eye_center[0], primitive.eye_center[1], 0.0, 0.0],
             };
             queue.write_buffer(&primitive.model_buffer, 0, bytemuck::bytes_of(&uniform));
         }
@@ -865,6 +913,7 @@ impl Renderer {
             transition_start: 0.0,
             pointer: None,
             pointer_smooth: Vec2::ZERO,
+            speech_amount: 0.0,
             model_animation: model,
             retarget,
             opacity: 1.0,
@@ -887,6 +936,14 @@ impl Renderer {
             facing: 0.0,
             body_yaw: BASE_YAW,
             last_render_at: None,
+            blink_started: -1.0,
+            blink_next_at: 2.2,
+            blink_again_at: None,
+            blink_seed: 0x9e37_79b9,
+            blink_override: std::env::var("RP_BLINK")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .map(|value| value.clamp(0.0, 1.0)),
             ui: ui::UiState {
                 language: Language::from_env(),
                 ..Default::default()
@@ -938,6 +995,45 @@ impl Renderer {
 
     pub fn set_idle_time(&mut self, seconds: f32) {
         self.idle_time = seconds.max(0.0);
+    }
+
+    /// Blink on a randomized 2.4–7 s schedule, with an occasional double
+    /// blink. The curve closes fast, holds for a moment, then opens a little
+    /// slower, which is what reads as a natural blink rather than a scale pop.
+    fn blink_amount(&mut self, t: f32) -> f32 {
+        if let Some(amount) = self.blink_override {
+            return amount;
+        }
+        if t + 0.1 < self.blink_started {
+            // The clock restarted (new renderer or paused surface).
+            self.blink_started = -1.0;
+            self.blink_next_at = t + 2.2;
+            self.blink_again_at = None;
+        }
+        if t >= self.blink_next_at {
+            self.blink_started = t;
+            if self.blink_rand() < 0.18 {
+                self.blink_again_at = Some(t + 0.34);
+            } else {
+                self.blink_again_at = None;
+            }
+            self.blink_next_at = t + 2.4 + 4.6 * self.blink_rand();
+        }
+        if let Some(again) = self.blink_again_at
+            && t >= again
+        {
+            self.blink_started = t;
+            self.blink_again_at = None;
+        }
+        blink_curve(t - self.blink_started)
+    }
+
+    fn blink_rand(&mut self) -> f32 {
+        self.blink_seed = self
+            .blink_seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        (self.blink_seed >> 8) as f32 / (1u32 << 24) as f32
     }
 
     /// Cursor position in normalized window coordinates: x from -1 (left) to
@@ -1002,6 +1098,26 @@ impl Renderer {
         [layer_a, layer_b, blend, total.clamp(0.0, 1.0)]
     }
 
+    /// Overlay a small open-mouth decal while speaking. Surprise and Angry
+    /// already have their own open mouth, so leave those expressions alone.
+    fn speech_decal(&self, mut decal: [f32; 4], t: f32) -> [f32; 4] {
+        if self.speech_amount <= 0.01
+            || matches!(self.expression, Expression::Surprise | Expression::Angry)
+        {
+            return decal;
+        }
+        let open = speech_open(t) * self.speech_amount;
+        if decal[3] <= 1e-4 {
+            // No expression mouth: fade the open-mouth tile in on its own.
+            [2.0, 2.0, 0.0, open]
+        } else {
+            // Mix from the expression's mouth toward the open mouth.
+            decal[1] = 2.0;
+            decal[2] = open;
+            decal
+        }
+    }
+
     fn expression_mix(&self) -> ([(Expression, f32); 2], usize) {
         let mut mix = [(Expression::Neutral, 0.0), (Expression::Neutral, 0.0)];
         let Some((from, from_amount, started)) = self.expression_from else {
@@ -1025,6 +1141,11 @@ impl Renderer {
     }
 
     pub fn set_speech(&mut self, text: Option<String>, alpha: f32) {
+        self.speech_amount = if text.is_some() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.ui.speech = text.map(|text| ui::SpeechState { text, alpha });
     }
 
@@ -1165,12 +1286,13 @@ impl Renderer {
         // reached in about a quarter of a second.
         self.body_yaw += (target_yaw - self.body_yaw) * (1.0 - (-dt * 9.0).exp());
         let gaze_target = self.pointer.unwrap_or(Vec2::ZERO);
-        self.pointer_smooth = self.pointer_smooth.lerp(gaze_target, 0.14);
+        let gaze_follow = 1.0 - (-dt * 5.5).exp();
+        self.pointer_smooth = self.pointer_smooth.lerp(gaze_target, gaze_follow);
         let gaze = (self.pointer_smooth + Vec2::new(self.facing * 0.55, 0.0))
             .clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
         let (expression_mix, expression_count) = self.expression_mix();
         let expressions = &expression_mix[..expression_count];
-        let decal = Self::decal_mix(expressions);
+        let decal = self.speech_decal(Self::decal_mix(expressions), t);
         let (sampled, mesh_world, mut bob) = self.model_animation.sample_current(
             t,
             action,
@@ -1182,7 +1304,7 @@ impl Renderer {
         let mut transition_done = false;
         if let Some((old_id, old_started)) = self.transition_from {
             let elapsed = (self.idle_time - self.transition_start).max(0.0);
-            let raw = (elapsed / 0.22).clamp(0.0, 1.0);
+            let raw = (elapsed / 0.30).clamp(0.0, 1.0);
             let blend = raw * raw * (3.0 - 2.0 * raw);
             if raw >= 1.0 {
                 transition_done = true;
@@ -1223,7 +1345,7 @@ impl Renderer {
             view_proj: self.current_view_proj().to_cols_array_2d(),
             light_dir: [-0.35, 0.55, 0.75, 0.0],
             eye: [0.0, 0.08, 5.4, 1.0],
-            params: [0.35, self.opacity, 0.0, 0.0],
+            params: [0.35, self.opacity, self.blink_amount(t), 0.0],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1260,13 +1382,19 @@ impl Renderer {
                 base_color: prim.base_color_factor,
                 material: prim.material,
                 emissive: prim.emissive,
-                params: prim.params,
+                params: [
+                    prim.params[0],
+                    prim.params[1],
+                    0.0,
+                    if prim.is_eye { 1.0 } else { 0.0 },
+                ],
                 expression: if prim.is_face { decal } else { [0.0; 4] },
                 decal_rect: if prim.is_face {
                     FACE_DECAL_RECT
                 } else {
                     [0.0; 4]
                 },
+                eye: [prim.eye_center[0], prim.eye_center[1], 0.0, 0.0],
             };
             self.queue
                 .write_buffer(&prim.model_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1680,6 +1808,38 @@ fn flat_normal_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Text
     )
 }
 
+fn eye_center(vertices: &[Vertex]) -> Option<[f32; 2]> {
+    // Both eyes live in one primitive. Use the half that actually contains
+    // geometry (the exact side does not matter because the centre line is
+    // mirrored) and take the middle of its bounds. The shader mirrors this x
+    // for the other eye. Return None for a centred/single-eye primitive so we
+    // never collapse the whole mesh to the model origin.
+    let positive = vertices
+        .iter()
+        .filter(|vertex| vertex.position[0] >= 0.0)
+        .map(|vertex| Vec2::new(vertex.position[0], vertex.position[1]));
+    let negative = vertices
+        .iter()
+        .filter(|vertex| vertex.position[0] < 0.0)
+        .map(|vertex| Vec2::new(-vertex.position[0], vertex.position[1]));
+    let mut min = Vec2::splat(f32::MAX);
+    let mut max = Vec2::splat(f32::MIN);
+    let mut any = false;
+    for point in positive.chain(negative) {
+        min = min.min(point);
+        max = max.max(point);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    let centre = (min + max) * 0.5;
+    if centre.x < 1e-4 {
+        return None;
+    }
+    Some(centre.to_array())
+}
+
 fn build_primitives(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1753,6 +1913,13 @@ fn build_primitives(
         ];
         let params = [prim.normal_scale, prim.occlusion_strength, 0.0, 0.0];
         let is_face = prim.material_name.to_ascii_lowercase().contains("face");
+        let eye_center = if prim.material_name.to_ascii_lowercase().contains("eye") {
+            eye_center(&prim.vertices)
+        } else {
+            None
+        };
+        let is_eye = eye_center.is_some();
+        let eye_center = eye_center.unwrap_or([0.0; 2]);
         let expression = [1.0, 1.0, 0.0, 0.0];
         let decal_rect = if is_face { FACE_DECAL_RECT } else { [0.0; 4] };
         let uniform = ModelUniform {
@@ -1763,6 +1930,7 @@ fn build_primitives(
             params,
             expression,
             decal_rect,
+            eye: [eye_center[0], eye_center[1], 0.0, 0.0],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("primitive-uniform"),
@@ -1821,8 +1989,34 @@ fn build_primitives(
             params,
             alpha_mode: prim.alpha_mode,
             is_face,
+            is_eye,
+            eye_center,
         });
     }
     result.sort_by_key(|primitive| primitive.alpha_mode == AlphaMode::Blend);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blink_curve_closes_and_opens_smoothly() {
+        assert_eq!(blink_curve(-0.1), 0.0);
+        assert!(blink_curve(0.04) > 0.0 && blink_curve(0.04) < 1.0);
+        assert_eq!(blink_curve(0.1), 1.0);
+        assert!((blink_curve(0.215) - 0.5).abs() < 1e-6);
+        assert_eq!(blink_curve(0.4), 0.0);
+        assert!(blink_curve(0.05) < blink_curve(0.075));
+        assert!(blink_curve(0.18) > blink_curve(0.25));
+    }
+
+    #[test]
+    fn speech_mouth_stays_within_its_gate() {
+        for i in 0..1000 {
+            let open = speech_open(i as f32 * 0.013);
+            assert!((0.0..=0.78).contains(&open), "open={open}");
+        }
+    }
 }

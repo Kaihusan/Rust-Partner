@@ -5,17 +5,17 @@ desktop pet, dibangun dengan **Rust**. Karakter 3D dirender dari model hasil exp
 Blender (glTF/GLB), dengan partner brain lokal, LLM opsional, dan rencana dukungan
 suara.
 
-> Status: **Milestone 9 (screen awareness) selesai** — overlay transparan,
+> Status: **Milestone 10 (animation liveliness) selesai** — overlay transparan,
 > model Aemeath HQ dengan material PBR (normal/metallic-roughness/occlusion),
-> supersampling 2×, animasi idle + **clip eksternal hasil retargeting** (wave,
-> dance, walk) dengan fallback prosedural, **ekspresi wajah berbasis bone + decal**
-> (senyum, kaget, sedih, marah, sayang, berpikir), **partner brain lokal** dengan
-> mood/affection/ingatan nama dan **LLM opsional** (OpenAI-compatible), chat
-> bilingual, UI pengaturan, otonomi yang bisa **berjalan keliling layar**, kepala
-> mengikuti kursor **di seluruh desktop**, click-through, window-perch, overlay
-> otomatis tersembunyi saat fullscreen, **screen awareness opt-in**, serta
-> **persistensi, tray icon, autostart, dan single-instance** untuk pemakaian
-> sehari-hari. Voice masih menyusul.
+> supersampling 2×, animasi idle berlapis + **blink**, clip eksternal hasil
+> retargeting (wave, dance, walk) dengan fallback prosedural, **ekspresi wajah
+> berbasis bone + decal** (senyum, kaget, sedih, marah, sayang, berpikir),
+> **partner brain lokal** dengan mood/affection/ingatan nama dan **LLM opsional**
+> (OpenAI-compatible), chat bilingual, UI pengaturan, otonomi yang bisa
+> **berjalan keliling layar**, kepala mengikuti kursor **di seluruh desktop**,
+> click-through, window-perch, overlay otomatis tersembunyi saat fullscreen,
+> **screen awareness opt-in**, serta **persistensi, tray icon, autostart, dan
+> single-instance** untuk pemakaian sehari-hari. Voice masih menyusul.
 
 ## Fitur yang direncanakan
 
@@ -23,6 +23,8 @@ suara.
 - [x] Render model 3D skinned (glTF/GLB) dengan material PBR: base-color,
       normal, metallic-roughness, occlusion, dan emissive
 - [x] Animasi skinned: idle, wave, dance, look-around, walk
+- [x] Idle berlapis: napas, weight shift, follow-through lengan, glance, kain/rambut
+- [x] Blink acak + mulut bergerak saat bicara
 - [x] Retargeting runtime clip eksternal (UAL, Vuena) ke skeleton karakter
 - [x] Ekspresi wajah: senyum, kaget, sedih, marah, sayang, berpikir + micro-motion
 - [x] Supersampling 2× + tone mapping untuk tepi dan pencahayaan lebih halus
@@ -98,10 +100,14 @@ bawah `Bip001Head`. Ekspresi karena itu dibangun dari dua lapis:
   dan dagu di UV wajah, lalu di-blend sesuai bobot ekspresi. Transisi memakai
   crossfade 0,28 s; ekspresi netral tidak mengencerkan decal ekspresi lain.
 
-Tidak ada blink karena kelopak mata tidak memiliki bone terpisah; variasi ekspresi
-idle berkala (tersenyum, berpikir, sayang) yang membuat wajah terasa hidup. Mood
-partner (senang, sedih, marah, sayang, penasaran) memilih ekspresi secara otomatis,
-jadi tidak ada tombol animasi manual.
+Rig tidak punya bone kelopak mata, jadi **blink** dibuat dengan menyusutkan
+primitif mata secara vertikal di shader. Tekstur wajah sudah memuat kelopak mata
+tertutup, sehingga hasilnya terbaca sebagai blink alami, bukan mata yang hilang.
+Jadwalnya acak 2,4–7 s dan kadang melakukan double-blink. Saat speech bubble
+tampil, decal mulut terbuka ditumpuk agar karakter terlihat sedang bicara.
+Variasi ekspresi idle berkala (tersenyum, berpikir, sayang) melengkapi wajah, dan
+mood partner (senang, sedih, marah, sayang, penasaran) memilih ekspresi secara
+otomatis, jadi tidak ada tombol animasi manual.
 
 ## Otonomi
 
@@ -223,6 +229,7 @@ Variabel lingkungan untuk konfigurasi dan diagnostik:
 | `RP_GAZE` | Override arah pandang, format `x,y` (contoh `1,0` menoleh ke kanan). Menonaktifkan otonomi secara default. |
 | `RP_EXPRESSION` | Paksa ekspresi: `neutral`, `smile`, `surprise`, `sad`, `angry`, `affection`, `thinking`. Untuk diagnostik. |
 | `RP_EXPRESSION_AMOUNT` | Kekuatan ekspresi `0..1` (default `1`). |
+| `RP_BLINK` | Paksa blink `0..1` (diagnostik tampilan mata). |
 | `RP_SPEECH` | Tampilkan teks speech bubble tertentu saat start. |
 | `RP_CAMERA` | `face` untuk kamera close-up wajah (diagnostik ekspresi). |
 | `RP_LANG` | `en` untuk mulai dalam bahasa Inggris; default mengikuti config. |

@@ -3,7 +3,7 @@ struct Globals {
     /// Direction from the character toward the key light (normalized).
     light_dir: vec4<f32>,
     eye: vec4<f32>,
-    // x = ambient multiplier, y = overlay opacity, z/w unused.
+    // x = ambient multiplier, y = overlay opacity, z = blink closure, w unused.
     params: vec4<f32>,
 };
 
@@ -23,6 +23,9 @@ struct ModelData {
     expression: vec4<f32>,
     /// Expression decal rectangle in face UV space: u0, v0, u1, v1.
     decal_rect: vec4<f32>,
+    /// Eye centre in model space: x = distance from the centre line, y = height.
+    /// Only meaningful when params.w is 1 (the eye primitive).
+    eye: vec4<f32>,
 };
 
 @group(1) @binding(0) var<uniform> model_data: ModelData;
@@ -67,6 +70,23 @@ struct VsOut {
     @location(3) world_tangent: vec4<f32>,
 };
 
+/// Squash the iris toward the eye centre while blinking. The face texture
+/// already has painted eyelids underneath, so collapsing the separate eye
+/// primitive reads as a real blink instead of a pair of missing eyeballs.
+fn blink_position(position: vec3<f32>) -> vec3<f32> {
+    if model_data.params.w < 0.5 {
+        return position;
+    }
+    let blink = clamp(globals.params.z, 0.0, 1.0);
+    let centre_x = select(-model_data.eye.x, model_data.eye.x, position.x >= 0.0);
+    let centre = vec2<f32>(centre_x, model_data.eye.y);
+    let squash = mix(1.0, 0.02, blink);
+    var p = position;
+    p.y = centre.y + (position.y - centre.y) * squash;
+    p.x = centre.x + (position.x - centre.x) * mix(1.0, 0.90, blink);
+    return p;
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
@@ -87,7 +107,7 @@ fn vs_main(in: VsIn) -> VsOut {
             vec4<f32>(0.0, 0.0, 0.0, 1.0)
         );
     }
-    let skinned_position = skin_matrix * vec4<f32>(in.position, 1.0);
+    let skinned_position = skin_matrix * vec4<f32>(blink_position(in.position), 1.0);
     let skinned_normal = (skin_matrix * vec4<f32>(in.normal, 0.0)).xyz;
     let skinned_tangent = (skin_matrix * vec4<f32>(in.tangent.xyz, 0.0)).xyz;
     let world = model_data.model * skinned_position;

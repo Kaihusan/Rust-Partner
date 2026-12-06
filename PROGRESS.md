@@ -520,6 +520,62 @@ src/
 └── render/ui.rs     # baris settings screen vision + hit-test
 ```
 
+## Milestone 10 (Animation Liveliness) — Selesai
+
+### Apa yang dibangun
+
+| Fitur | File | Catatan |
+|-------|------|---------|
+| Blink | `src/render/mod.rs`, `src/render/shader.wgsl` | Primitif mata disusutkan vertikal di vertex shader (rig tidak punya bone kelopak). Pusat tiap mata dihitung dari bounds primitif, dikirim lewat uniform. Jadwal acak 2,4–7 s, 18% peluang double-blink; kurva cepat menutup, tahan, lalu membuka lebih lambat. `RP_BLINK` untuk diagnostik. |
+| Idle berlapis | `src/render/gltf_loader.rs` | Napas menjalar lewat spine/neck/head, weight shift pelvis dengan counter-rotation spine, lutut/ankle lembut agar kaki tetap menapak, lengan menggantung lebih dekat tubuh dengan follow-through siku/pergelangan, glance sesekali, dan drift kepala multi-frekuensi. |
+| Kain & rambut | `src/render/gltf_loader.rs` | Semua root chain `Bone_Hair`/`Bone_Skirt`/`Bone_Piao` bergerak dengan energi berbeda per aksi (idle 1.0, walk 1.8, dance 2.0), bukan hanya 10 bone tetap. |
+| Gaze frame-rate independent | `src/render/mod.rs` | Smoothing memakai `1 - exp(-dt * 5.5)` sehingga kecepatan respons sama di FPS berapa pun. |
+| Mulut bicara | `src/render/mod.rs`, `src/render/expression.rs` | Saat speech bubble tampil, decal mulut terbuka dianimasikan dengan dua frekuensi + gate frasa. Ekspresi surprise/angry yang sudah bermulut terbuka tidak ditimpa. |
+| Transisi aksi | `src/render/mod.rs` | Crossfade masuk aksi diperpanjang 0,22 → 0,30 s agar perubahan pose tidak terasa menyentak. |
+
+### Pelajaran teknis
+
+1. **Blink butuh pusat mata per sisi.**
+   Kedua mata berada dalam satu primitif, jadi shader memilih pusat x positif
+   atau negatif berdasarkan posisi vertex, lalu menyusutkan y menuju pusat itu.
+   Primitive yang tidak punya geometri di satu sisi mengembalikan `None` agar
+   seluruh mesh tidak pernah runtuh ke origin.
+
+2. **Kaki tetap ditanam saat lutut ditekuk.**
+   Rotasi thigh dan foot masing-masing setengah dari rotasi calf membuat kaki
+   bawah tetap vertikal dan telapak tidak melayang, tanpa IK.
+
+3. **Rotasi chain hanya di root.**
+   Memutar setiap segmen rambut mengalikan sudut di sepanjang chain. Rotasi
+   diterapkan hanya pada segmen yang parent-nya bukan bagian chain yang sama.
+
+4. **Idle tidak boleh berupa satu sine loop.**
+   Beberapa frekuensi yang tidak kelipatan (0.95, 0.62/0.24/0.083, 0.11/0.037)
+   membuat pose tidak pernah mengulang persis dan terlihat lebih hidup.
+
+### Validasi yang sudah dilakukan
+
+- ✅ `cargo fmt --check`, `cargo check --all-targets` clean
+- ✅ `cargo test` — 43 tests pass, 1 manual capture test ignored
+- ✅ `cargo clippy --all-targets` — tidak ada warning baru; warning lama tetap
+- ✅ Capture idle full-body: stance rileks, kaki tetap menapak, lengan dan kepala
+  bergerak halus antar frame
+- ✅ Capture wajah `RP_BLINK=1`: mata tertutup dengan kelopak painted terlihat
+- ✅ Capture wajah saat `RP_SPEECH`: mulut terbuka/tertutup bergantian
+- ✅ Capture walk: clip retarget tetap dimainkan, kain mengikuti dengan energi lebih
+- ✅ Semua run memakai `RP_CONFIG` di folder temp agar config user tidak tersentuh
+
+### Struktur file
+
+```
+src/render/
+├── mod.rs          # blink scheduler + shader uniform, speech decal, gaze smoothing
+├── shader.wgsl     # squash primitif mata saat blink
+├── gltf_loader.rs  # idle berlapis, cloth/hair follow-through, rotasi chain
+├── expression.rs   # pose wajah + micro-motion
+└── retarget.rs     # clip walk/wave/dance
+```
+
 ## Next Steps
 
 - [ ] Library animasi lebih luas (idle variation, emote, duduk) + pemilihan clip per model

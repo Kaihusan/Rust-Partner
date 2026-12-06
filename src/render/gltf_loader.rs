@@ -120,9 +120,16 @@ impl LoadedModel {
             .iter()
             .position(|candidate| candidate == name)
         {
-            let q = Quat::from_axis_angle(self.bone_axes[index][axis], angle);
-            nodes[index].rotation = (q * nodes[index].rotation).normalize();
+            self.rotate_bone_index(nodes, index, axis, angle);
         }
+    }
+
+    fn rotate_bone_index(&self, nodes: &mut [NodeData], index: usize, axis: usize, angle: f32) {
+        if angle.abs() < 1e-6 {
+            return;
+        }
+        let q = Quat::from_axis_angle(self.bone_axes[index][axis], angle);
+        nodes[index].rotation = (q * nodes[index].rotation).normalize();
     }
 
     fn skin_from_nodes(&self, nodes: Vec<NodeData>) -> (Vec<Mat4>, Mat4) {
@@ -171,42 +178,125 @@ impl LoadedModel {
     }
 
     /// Slow, quiet "alive" motion used whenever the character is not doing an
-    /// explicit gesture: breathing, a little weight shift, head drift, and hair.
+    /// explicit gesture. Several incommensurate layers keep the pose from
+    /// looking like a short sine loop: breathing, a slow weight shift with
+    /// softened knees, arm follow-through, little head glances, and cloth
+    /// motion with a lag behind the body.
     fn apply_idle(&self, nodes: &mut [NodeData], t: f32) {
-        let breathe = (t * 1.35).sin();
-        let sway = (t * 0.37).sin();
-        let glance = (t * 0.23).sin();
+        fn smooth(p: f32) -> f32 {
+            let p = p.clamp(0.0, 1.0);
+            p * p * (3.0 - 2.0 * p)
+        }
+        fn glance(t: f32, period: f32, phase: f32) -> f32 {
+            // A quick look (100 ms), a short hold, then an unhurried return.
+            // Using absolute seconds here keeps the saccade crisp even when
+            // the event period is long.
+            let local = (t / period + phase).rem_euclid(1.0) * period;
+            if local < 0.10 {
+                smooth(local / 0.10)
+            } else if local < 1.5 {
+                1.0
+            } else if local < 1.9 {
+                1.0 - smooth((local - 1.5) / 0.4)
+            } else {
+                0.0
+            }
+        }
 
-        self.rotate_bone(nodes, "Bip001Spine", 0, breathe * 0.012);
-        self.rotate_bone(nodes, "Bip001Spine1", 0, breathe * 0.008);
-        self.rotate_bone(nodes, "Bip001Neck", 0, -breathe * 0.006);
-        self.rotate_bone(nodes, "Bip001Head", 0, -breathe * 0.010);
-        self.rotate_bone(nodes, "Bip001Head", 1, glance * 0.07);
-        self.rotate_bone(nodes, "Bip001Neck", 1, glance * 0.035);
-        self.rotate_bone(nodes, "Bip001Pelvis", 2, sway * 0.018);
-        self.rotate_bone(nodes, "Bip001Spine", 2, -sway * 0.014);
-        self.rotate_bone(nodes, "Bip001Head", 2, sway * 0.010);
-        self.rotate_bone(nodes, "Bip001LUpperArm", 2, -0.05 + breathe * 0.006);
-        self.rotate_bone(nodes, "Bip001RUpperArm", 2, 0.05 - breathe * 0.006);
+        let breath = (t * 0.95).sin() * (0.78 + 0.22 * (t * 0.093 + 0.7).sin());
+        let weight =
+            (0.62 * (t * 0.24 + 0.3).sin() + 0.38 * (t * 0.083 + 1.9).sin()).clamp(-1.0, 1.0);
+        let drift = 0.60 * (t * 0.11 + 1.4).sin() + 0.40 * (t * 0.037).sin();
+        let arm = 0.55 * (t * 0.37 + 0.2).sin() + 0.45 * (t * 0.151 + 2.2).sin();
+        let look =
+            0.8 * glance(t, 7.3, 0.11) - 0.6 * glance(t, 11.9, 0.63) + 0.3 * glance(t, 5.3, 0.41);
 
-        // Hair and ribbon roots trail behind the body with a slight delay.
-        const HAIR: [&str; 10] = [
-            "Bone_Hair011_L",
-            "Bone_Hair011_R",
-            "Bone_Hair021_L",
-            "Bone_Hair021_R",
-            "Bone_Hair031_L",
-            "Bone_Hair031_R",
-            "Bone_Hair041_L",
-            "Bone_Hair041_R",
-            "Bone_Piao011_M",
-            "Bone_Piao021_L",
-        ];
-        for (i, name) in HAIR.iter().enumerate() {
-            let phase = t * 1.1 + i as f32 * 0.63;
-            let amount = 0.008 + 0.006 * (i % 3) as f32;
-            self.rotate_bone(nodes, name, 2, phase.sin() * amount);
-            self.rotate_bone(nodes, name, 0, (phase * 0.7).sin() * amount * 0.6);
+        // Breathing travels through the whole torso instead of only the spine,
+        // with the neck and head countering so the gaze stays level.
+        self.rotate_bone(nodes, "Bip001Spine", 0, breath * 0.014);
+        self.rotate_bone(nodes, "Bip001Spine1", 0, breath * 0.009);
+        self.rotate_bone(nodes, "Bip001Neck", 0, -breath * 0.005);
+        self.rotate_bone(nodes, "Bip001Head", 0, -breath * 0.008);
+        self.rotate_bone(nodes, "Bip001Spine1", 2, breath * 0.004);
+
+        // The pelvis carries the weight shift; the spine counters it so the
+        // shoulders stay over the feet instead of the whole body tilting.
+        self.rotate_bone(nodes, "Bip001Pelvis", 2, weight * 0.026);
+        self.rotate_bone(nodes, "Bip001Spine", 2, -weight * 0.019);
+        self.rotate_bone(nodes, "Bip001Spine1", 2, -weight * 0.008);
+        self.rotate_bone(nodes, "Bip001Head", 2, weight * 0.009);
+
+        // Soft knees make the stance read as relaxed. The thigh and ankle
+        // split the bend so the feet stay planted.
+        let bend_l = 0.030 + 0.014 * (0.5 + 0.5 * weight);
+        let bend_r = 0.030 + 0.014 * (0.5 - 0.5 * weight);
+        for (thigh, calf, foot, bend, side) in [
+            ("Bip001LThigh", "Bip001LCalf", "Bip001LFoot", bend_l, 1.0),
+            ("Bip001RThigh", "Bip001RCalf", "Bip001RFoot", bend_r, -1.0),
+        ] {
+            self.rotate_bone(nodes, thigh, 0, -bend * 0.5);
+            self.rotate_bone(nodes, thigh, 2, 0.022 * side);
+            self.rotate_bone(nodes, calf, 0, bend);
+            self.rotate_bone(nodes, foot, 0, -bend * 0.5);
+        }
+
+        // Arms hang closer to the body than the bind pose and follow the
+        // breathing/sway with a slight delay at the elbow.
+        self.rotate_bone(
+            nodes,
+            "Bip001LUpperArm",
+            2,
+            -0.145 + breath * 0.010 + weight * 0.008,
+        );
+        self.rotate_bone(
+            nodes,
+            "Bip001RUpperArm",
+            2,
+            0.145 - breath * 0.010 - weight * 0.008,
+        );
+        self.rotate_bone(nodes, "Bip001LUpperArm", 0, arm * 0.018);
+        self.rotate_bone(nodes, "Bip001RUpperArm", 0, -arm * 0.018);
+        self.rotate_bone(nodes, "Bip001LForearm", 0, -0.075 - breath * 0.012);
+        self.rotate_bone(nodes, "Bip001RForearm", 0, -0.075 - breath * 0.012);
+        self.rotate_bone(nodes, "Bip001LHand", 2, arm * 0.010);
+        self.rotate_bone(nodes, "Bip001RHand", 2, -arm * 0.010);
+
+        // A slow head drift plus occasional little glances. The cursor gaze is
+        // layered on top separately, so this is the "resting" head motion.
+        self.rotate_bone(nodes, "Bip001Neck", 1, drift * 0.018 + look * 0.035);
+        self.rotate_bone(nodes, "Bip001Head", 1, drift * 0.050 + look * 0.100);
+        self.rotate_bone(nodes, "Bip001Head", 0, drift * 0.006 - look * 0.012);
+        self.rotate_bone(nodes, "Bip001Head", 2, drift * 0.010 - look * 0.015);
+    }
+
+    /// Cloth and hair roots trail the body. Only chain roots are rotated here;
+    /// rotating every segment would multiply the angle down the chain. The
+    /// caller supplies extra energy for walking and dancing.
+    fn apply_cloth(&self, nodes: &mut [NodeData], t: f32, energy: f32) {
+        for (index, name) in self.node_names.iter().enumerate() {
+            let (prefix, amplitude) = if name.starts_with("Bone_Hair") {
+                ("Bone_Hair", 0.010)
+            } else if name.starts_with("Bone_Skirt") {
+                ("Bone_Skirt", 0.005)
+            } else if name.starts_with("Bone_Piao") {
+                ("Bone_Piao", 0.0035)
+            } else {
+                continue;
+            };
+            if let Some(parent) = nodes[index].parent
+                && self.node_names[parent].starts_with(prefix)
+            {
+                continue;
+            }
+            let phase = t * 0.9 + index as f32 * 0.61;
+            let amplitude = amplitude * energy;
+            self.rotate_bone_index(nodes, index, 2, phase.sin() * amplitude);
+            self.rotate_bone_index(
+                nodes,
+                index,
+                0,
+                (phase * 0.73 + 1.3).sin() * amplitude * 0.55,
+            );
         }
     }
 
@@ -428,6 +518,14 @@ impl LoadedModel {
                 }
             }
         }
+        let cloth_energy = match action.action {
+            Action::Idle => 1.0,
+            Action::Walk => 1.8,
+            Action::Wave => 1.25,
+            Action::Dance => 2.0,
+            Action::LookAround => 1.15,
+        };
+        self.apply_cloth(&mut nodes, t, cloth_energy);
         // Look-around already drives the head across a wide arc; let the cursor
         // nudge it only slightly so the two motions do not fight. Authored
         // clips already carry their own head motion, so only add a hint of gaze.
