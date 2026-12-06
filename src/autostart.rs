@@ -17,8 +17,9 @@ mod platform {
     use anyhow::{Context, Result, bail};
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ,
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
     };
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -35,6 +36,31 @@ mod platform {
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key) };
         if status != ERROR_SUCCESS {
             bail!("open Run registry key failed with code {status}");
+        }
+        Ok(key)
+    }
+
+    /// Open the per-user `Run` key or create it. A fresh Windows profile does
+    /// not necessarily create this key until an app writes to it.
+    fn create_run() -> Result<HKEY> {
+        let subkey = wide(RUN_KEY);
+        let mut key: HKEY = 0;
+        let mut disposition = 0u32;
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                std::ptr::null(),
+                &mut key,
+                &mut disposition,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("create Run registry key failed with code {status}");
         }
         Ok(key)
     }
@@ -62,9 +88,10 @@ mod platform {
         status == ERROR_SUCCESS && kind == REG_SZ && size > 0
     }
 
-    /// Write or remove one value in the per-user `Run` key.
+    /// Write or remove one value in the per-user `Run` key, creating the key
+    /// when needed.
     fn write_value(name: &str, command: Option<&str>) -> Result<()> {
-        let key = open_run(KEY_SET_VALUE | KEY_QUERY_VALUE)?;
+        let key = create_run()?;
         let name = wide(name);
         let status = unsafe {
             match command {
