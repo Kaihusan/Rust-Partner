@@ -11,14 +11,17 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowId};
 
-use crate::autonomy::{ACTION_IDLE, ACTION_WALK, Autonomy, Context as AutonomyContext, Decision};
+use crate::autonomy::{
+    ACTION_CHEER, ACTION_DANCE, ACTION_IDLE, ACTION_LOOK, ACTION_SHY, ACTION_STRETCH, ACTION_TALK,
+    ACTION_WALK, ACTION_WAVE, Autonomy, Context as AutonomyContext, Decision,
+};
 use crate::autostart;
 use crate::config::Config;
 use crate::i18n::Language;
 use crate::partner::{Context as PartnerContext, Partner};
 use crate::perch;
 use crate::platform;
-use crate::render::{RenderStatus, Renderer, ui};
+use crate::render::{Expression, RenderStatus, Renderer, ui};
 use crate::tray::{self, Tray};
 use crate::vision;
 
@@ -60,6 +63,7 @@ pub struct App {
     animation_started: Option<Instant>,
     last_tick: Option<f32>,
     current_action: u32,
+    talking_auto: bool,
     manual_action: bool,
     ui: UiMode,
     chat_text: String,
@@ -96,6 +100,8 @@ pub struct App {
     autostart_enabled: bool,
     tray: Option<Tray>,
     window_visible: bool,
+    cursor_active_until: f32,
+    prev_cursor_client: Option<(f64, f64)>,
     vision_enabled: bool,
     vision_available: bool,
     /// The current run was started with `RP_VISION`; keep that diagnostic
@@ -129,6 +135,7 @@ impl Default for App {
             animation_started: None,
             last_tick: None,
             current_action: ACTION_IDLE,
+            talking_auto: false,
             manual_action: false,
             ui: UiMode::None,
             chat_text: String::new(),
@@ -165,6 +172,8 @@ impl Default for App {
             autostart_enabled: false,
             tray: None,
             window_visible: true,
+            cursor_active_until: 0.0,
+            prev_cursor_client: None,
             vision_enabled: false,
             vision_available: false,
             vision_override: false,
@@ -174,6 +183,20 @@ impl Default for App {
             vision_job: None,
             chat_vision: None,
         }
+    }
+}
+
+fn adaptive_frame_interval_ms(visible: bool, high_fps: bool) -> u64 {
+    if !visible {
+        // Overlay is hidden (tray or fullscreen app): skip rendering completely
+        // and only wake 4x/sec to poll tray events and fullscreen exit.
+        250
+    } else if high_fps {
+        // ~60 FPS while animating, interacting, dragging, speaking, or tracking cursor.
+        16
+    } else {
+        // ~30 FPS during calm idle to keep integrated GPU & battery usage low.
+        33
     }
 }
 
@@ -262,6 +285,10 @@ impl App {
 
     fn ui_open(&self) -> bool {
         !matches!(self.ui, UiMode::None)
+    }
+
+    fn overlay_is_visible(&self) -> bool {
+        self.window_visible && !(self.fullscreen_active && !self.keep_on_fullscreen)
     }
 
     fn stop_following(&mut self) {
@@ -422,7 +449,40 @@ impl App {
                 .speech(now)
                 .map(|speech| (speech.text, speech.alpha))
         };
-        let expression = (!self.expression_override).then(|| self.partner.expression(now));
+        let speaking = speech.is_some();
+        // Automatically animate VTuber talking gestures whenever she speaks while idle.
+        if !self.manual_action {
+            if speaking && self.current_action == ACTION_IDLE && !self.talking_auto {
+                self.talking_auto = true;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_action(ACTION_TALK, now);
+                }
+            } else if (!speaking || self.current_action != ACTION_IDLE) && self.talking_auto {
+                self.talking_auto = false;
+                if self.current_action == ACTION_IDLE
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.set_action(ACTION_IDLE, now);
+                }
+            }
+        }
+
+        let action_expression = match self.current_action {
+            ACTION_WAVE => Some(Expression::Wink),
+            ACTION_DANCE => Some(Expression::Excited),
+            ACTION_LOOK => Some(Expression::Thinking),
+            ACTION_CHEER => Some(Expression::Excited),
+            ACTION_STRETCH => Some(Expression::Sleepy),
+            ACTION_SHY => Some(Expression::Shy),
+            _ => None,
+        };
+        let expression = (!self.expression_override).then(|| {
+            if self.partner.has_active_expression_hold(now) {
+                self.partner.expression(now)
+            } else {
+                action_expression.unwrap_or_else(|| self.partner.expression(now))
+            }
+        });
         let (menu, menu_hover, settings, settings_hover, chat_open) = match self.ui {
             UiMode::None => (None, None, false, None, false),
             UiMode::Menu { anchor, hover } => (Some(anchor), hover, false, None, false),
@@ -619,7 +679,11 @@ impl App {
             window.set_visible(visible);
         }
         self.window_visible = visible;
-        if !visible {
+        if visible {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.on_resumed_visibility();
+            }
+        } else {
             self.last_cursor = None;
             self.pointer_client = None;
         }
@@ -909,7 +973,7 @@ impl App {
             self.finish_walk(now);
             return;
         };
-        self.walk_accum += self.walk_direction as f64 * 95.0 * dt;
+        self.walk_accum += self.walk_direction as f64 * 108.0 * dt;
         let whole = self.walk_accum.trunc();
         if whole == 0.0 {
             return;
@@ -972,6 +1036,8 @@ impl App {
             .unwrap_or(0.0);
         self.last_tick = Some(now);
 
+        let visible = self.overlay_is_visible();
+
         // Global Ctrl+Alt+P toggle. The overlay rarely has keyboard focus, so
         // poll the keys and toggle only on the rising edge.
         let hotkey = platform::perch_hotkey_down();
@@ -980,48 +1046,58 @@ impl App {
         }
         self.perch_hotkey_down = hotkey;
 
-        // Follow the active window before sampling the cursor: moving the
-        // overlay changes the cursor's client coordinates.
-        self.update_perch(&window, (width, height));
+        let mut pointer = None;
+        if visible {
+            // Follow the active window before sampling the cursor: moving the
+            // overlay changes the cursor's client coordinates.
+            self.update_perch(&window, (width, height));
 
-        let client = if platform::GLOBAL_CURSOR {
-            platform::cursor_client_position(&window)
-        } else {
-            None
-        };
-        if let Some(position) = client {
-            self.pointer_client = Some(position);
-        }
-
-        let pointer = if let Some(gaze) = self.gaze_override {
-            Some(gaze)
-        } else if platform::GLOBAL_CURSOR {
-            self.pointer_client
-                .and_then(|(x, y)| normalized_pointer(x, y, width, height))
-        } else {
-            self.last_pointer
-        };
-
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_idle_time(now);
-            if platform::GLOBAL_CURSOR || self.gaze_override.is_some() {
-                renderer.set_pointer(pointer);
+            let client = if platform::GLOBAL_CURSOR {
+                platform::cursor_client_position(&window)
+            } else {
+                None
+            };
+            if let Some(position) = client {
+                if self
+                    .prev_cursor_client
+                    .is_none_or(|(px, py)| (position.0 - px).abs() + (position.1 - py).abs() > 1.5)
+                {
+                    self.cursor_active_until = now + 0.85;
+                    self.prev_cursor_client = Some(position);
+                }
+                self.pointer_client = Some(position);
             }
-        }
 
-        // The whole window is interactive while a panel is open or the window
-        // is being dragged. Otherwise only the character's bounding box is.
-        let interactive = !platform::GLOBAL_CURSOR
-            || self.ui_open()
-            || self.dragging
-            || self.pressed_on_character
-            || self
-                .pointer_client
-                .is_none_or(|(x, y)| in_character_area(x, y, width, height, self.perch_scale));
-        let actual = platform::set_click_through(&window, !interactive);
-        if actual != self.click_through {
-            tracing::debug!("click-through={actual}");
-            self.click_through = actual;
+            pointer = if let Some(gaze) = self.gaze_override {
+                Some(gaze)
+            } else if platform::GLOBAL_CURSOR {
+                self.pointer_client
+                    .and_then(|(x, y)| normalized_pointer(x, y, width, height))
+            } else {
+                self.last_pointer
+            };
+
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_idle_time(now);
+                if platform::GLOBAL_CURSOR || self.gaze_override.is_some() {
+                    renderer.set_pointer(pointer);
+                }
+            }
+
+            // The whole window is interactive while a panel is open or the window
+            // is being dragged. Otherwise only the character's bounding box is.
+            let interactive = !platform::GLOBAL_CURSOR
+                || self.ui_open()
+                || self.dragging
+                || self.pressed_on_character
+                || self
+                    .pointer_client
+                    .is_none_or(|(x, y)| in_character_area(x, y, width, height, self.perch_scale));
+            let actual = platform::set_click_through(&window, !interactive);
+            if actual != self.click_through {
+                tracing::debug!("click-through={actual}");
+                self.click_through = actual;
+            }
         }
 
         // Window/process/idle queries are comparatively expensive, so poll
@@ -1055,6 +1131,8 @@ impl App {
                     window.set_visible(!fullscreen);
                     if fullscreen {
                         self.last_cursor = None;
+                    } else if let Some(renderer) = &mut self.renderer {
+                        renderer.on_resumed_visibility();
                     }
                     tracing::info!(
                         fullscreen,
@@ -1166,8 +1244,13 @@ impl ApplicationHandler for App {
         let model_path = std::env::var("RP_MODEL")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("assets/models/aemeath_idle_hq.glb")
+                let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let v2 = root.join("assets/models/aemeath_v2.glb");
+                if v2.exists() {
+                    v2
+                } else {
+                    root.join("assets/models/aemeath_idle_hq.glb")
+                }
             });
 
         match pollster::block_on(Renderer::new(window.clone(), &model_path)) {
@@ -1176,7 +1259,7 @@ impl ApplicationHandler for App {
                 let mut initial_action = ACTION_IDLE;
                 if let Some(value) = &action_env
                     && let Ok(id) = value.parse::<u32>()
-                    && id <= ACTION_WALK
+                    && id <= ACTION_SHY
                 {
                     renderer.set_action(id, 0.0);
                     initial_action = id;
@@ -1426,6 +1509,9 @@ impl ApplicationHandler for App {
                         let now = self.elapsed().unwrap_or(0.0);
                         self.finish_walk(now);
                         self.partner.drag_start(now);
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_drag_state(true, Vec2::ZERO);
+                        }
                         self.autonomy.defer(now, 5.0);
                         tracing::debug!("drag started");
                     }
@@ -1443,6 +1529,9 @@ impl ApplicationHandler for App {
                                 current.x + dx as i32,
                                 current.y + dy as i32,
                             ));
+                        }
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_drag_state(true, Vec2::new(dx as f32, dy as f32));
                         }
                         self.drag_screen = Some(current);
                     }
@@ -1547,12 +1636,23 @@ impl ApplicationHandler for App {
             return;
         }
         self.tick();
-        // 30 FPS is enough for gentle idle motion while avoiding an unthrottled GPU loop.
-        if let Some(window) = &self.window {
+        let now = self.elapsed().unwrap_or(0.0);
+        let visible = self.overlay_is_visible();
+        let motion_active = self
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::is_motion_active);
+        let high_fps = motion_active
+            || self.ui_open()
+            || self.dragging
+            || self.capture_dir.is_some()
+            || now < self.cursor_active_until;
+        if visible && let Some(window) = &self.window {
             window.request_redraw();
         }
+        let interval_ms = adaptive_frame_interval_ms(visible, high_fps);
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-            Instant::now() + std::time::Duration::from_millis(33),
+            Instant::now() + std::time::Duration::from_millis(interval_ms),
         ));
     }
 }
@@ -1654,6 +1754,9 @@ impl App {
         } else if self.pressed_on_character {
             if self.dragging {
                 self.partner.drag_end(now);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_drag_state(false, Vec2::ZERO);
+                }
                 self.autonomy.defer(now, 4.0);
                 // Remember the dragged spot as the free position so toggling
                 // perch off later returns here.
@@ -1672,7 +1775,20 @@ impl App {
                     self.last_character_click = Some((now, position.0, position.1));
                     tracing::debug!("character petted");
                     self.partner.pet(now);
-                    self.autonomy.defer(now, 3.0);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.trigger_pet();
+                    }
+                    if !self.manual_action {
+                        let reaction = if self.partner.pet_streak() >= 3 {
+                            ACTION_SHY
+                        } else {
+                            ACTION_CHEER
+                        };
+                        if let Some(decision) = self.autonomy.trigger_reaction(reaction, now) {
+                            self.apply_decision(decision, now);
+                        }
+                    }
+                    self.autonomy.defer(now, 3.5);
                 }
             }
             self.pressed_on_character = false;
@@ -1706,5 +1822,18 @@ impl App {
         ) {
             self.open_menu(Vec2::new(position.0 as f32, position.1 as f32), now);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adaptive_frame_interval_ms;
+
+    #[test]
+    fn adaptive_frame_interval_matches_activity_modes() {
+        assert_eq!(adaptive_frame_interval_ms(false, true), 250);
+        assert_eq!(adaptive_frame_interval_ms(false, false), 250);
+        assert_eq!(adaptive_frame_interval_ms(true, true), 16);
+        assert_eq!(adaptive_frame_interval_ms(true, false), 33);
     }
 }

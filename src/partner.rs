@@ -29,7 +29,7 @@ impl Mood {
         match self {
             Self::Neutral => Expression::Neutral,
             Self::Happy => Expression::Smile,
-            Self::Excited => Expression::Surprise,
+            Self::Excited => Expression::Excited,
             Self::Sad => Expression::Sad,
             Self::Angry => Expression::Angry,
             Self::Affection => Expression::Affection,
@@ -344,21 +344,30 @@ impl Partner {
             self.speech = None;
         }
 
-        // Blink is unavailable on this rig, so tiny idle expression changes do
-        // the job of keeping the face from looking frozen.
+        // Keep her face lively with varied anime expressions while idle
+        // (wink, soft smile, shy blush, curious thinking, or sleepy when quiet).
         if !ctx.busy && now >= self.next_idle_expression {
-            self.next_idle_expression = now + self.rng.range(9.0, 21.0);
+            self.next_idle_expression = now + self.rng.range(5.5, 13.0);
+            let user_quiet = ctx.idle_seconds.is_some_and(|idle| idle > 45.0);
             let roll = self.rng.unit();
-            self.idle_expression = if roll < 0.42 {
+            self.idle_expression = if user_quiet && roll < 0.45 {
+                Expression::Sleepy
+            } else if roll < 0.28 {
                 Expression::Smile
+            } else if roll < 0.46 {
+                Expression::Wink
             } else if roll < 0.60 {
                 Expression::Thinking
-            } else if roll < 0.70 {
+            } else if roll < 0.72 {
                 Expression::Affection
+            } else if roll < 0.82 {
+                Expression::Excited
+            } else if roll < 0.90 {
+                Expression::Shy
             } else {
                 Expression::Neutral
             };
-            self.idle_expression_until = now + self.rng.range(2.4, 4.8);
+            self.idle_expression_until = now + self.rng.range(2.8, 5.2);
         }
 
         // Welcome the user back after a real break.
@@ -400,6 +409,16 @@ impl Partner {
         }
     }
 
+    pub fn pet_streak(&self) -> u32 {
+        self.pet_streak
+    }
+
+    pub fn has_active_expression_hold(&self, now: f32) -> bool {
+        self.expression_hold
+            .as_ref()
+            .is_some_and(|hold| now < hold.until)
+    }
+
     pub fn pet(&mut self, now: f32) {
         if now - self.last_pet < 0.35 {
             return;
@@ -413,9 +432,20 @@ impl Partner {
         self.last_interaction = now;
         self.affection = (self.affection + 0.06).clamp(0.0, 1.0);
         self.set_mood(Mood::Affection, now, 5.0);
+        let expr = if self.pet_streak >= 3 {
+            Expression::Shy
+        } else if self.pet_streak == 2 {
+            if self.rng.chance(0.5) {
+                Expression::Wink
+            } else {
+                Expression::Excited
+            }
+        } else {
+            Expression::Affection
+        };
         self.expression_hold = Some(ExpressionHold {
-            expression: Expression::Affection,
-            until: now + 2.2,
+            expression: expr,
+            until: now + 2.8,
         });
         let line = if self.language == Language::English {
             if self.pet_streak >= 4 {
@@ -465,6 +495,14 @@ impl Partner {
         );
         self.say(now, line, 3.6);
         self.set_mood(Mood::Happy, now, 3.0);
+        self.expression_hold = Some(ExpressionHold {
+            expression: if self.rng.chance(0.5) {
+                Expression::Wink
+            } else {
+                Expression::Smile
+            },
+            until: now + 2.2,
+        });
     }
 
     pub fn chat(&mut self, now: f32, text: &str) {

@@ -17,6 +17,10 @@ pub const ACTION_WAVE: u32 = 1;
 pub const ACTION_DANCE: u32 = 2;
 pub const ACTION_LOOK: u32 = 3;
 pub const ACTION_WALK: u32 = 4;
+pub const ACTION_TALK: u32 = 5;
+pub const ACTION_CHEER: u32 = 6;
+pub const ACTION_STRETCH: u32 = 7;
+pub const ACTION_SHY: u32 = 8;
 
 pub enum Decision {
     /// Play a one-shot gesture (wave, dance, look around).
@@ -63,7 +67,7 @@ pub struct Autonomy {
 impl Autonomy {
     pub fn new(enabled: bool, fast: bool) -> Self {
         let mut rng = Rng::new();
-        let next_decision = if fast { 1.2 } else { rng.range(9.0, 18.0) };
+        let next_decision = if fast { 1.2 } else { rng.range(6.5, 13.0) };
         Self {
             enabled,
             fast,
@@ -135,15 +139,18 @@ impl Autonomy {
             return None;
         }
 
-        // Hovering near the character for a moment earns a small reaction.
+        // Hovering near the character for a moment earns a cute reaction.
         if let Some(pointer) = ctx.pointer {
             if pointer.length() < 0.42 {
                 let since = *self.cursor_near_since.get_or_insert(ctx.now);
-                if ctx.now - since > 1.2 && ctx.now - self.last_cursor_reaction > 28.0 {
+                if ctx.now - since > 1.1 && ctx.now - self.last_cursor_reaction > 20.0 {
                     self.last_cursor_reaction = ctx.now;
                     self.cursor_near_since = None;
-                    let action = if self.rng.chance(0.4) {
+                    let roll = self.rng.range(0.0, 1.0);
+                    let action = if roll < 0.38 {
                         ACTION_WAVE
+                    } else if roll < 0.70 {
+                        ACTION_SHY
                     } else {
                         ACTION_LOOK
                     };
@@ -176,20 +183,26 @@ impl Autonomy {
 
         if ctx.now >= self.next_decision {
             let roll = self.rng.range(0.0, 1.0);
-            if ctx.can_walk && roll >= 0.75 {
-                let duration = self.rng.range(3.5, 6.5);
+            if ctx.can_walk && roll >= 0.80 {
+                let duration = self.rng.range(3.5, 6.0);
                 self.acting = Some(Acting {
                     until: ctx.now + duration,
                 });
                 self.cursor_near_since = None;
                 return Some(Decision::Walk { duration });
             }
-            let action = if roll < 0.45 {
+            let action = if roll < 0.18 {
                 ACTION_LOOK
-            } else if roll < 0.72 {
+            } else if roll < 0.36 {
                 ACTION_WAVE
-            } else {
+            } else if roll < 0.52 {
                 ACTION_DANCE
+            } else if roll < 0.66 {
+                ACTION_CHEER
+            } else if roll < 0.82 {
+                ACTION_STRETCH
+            } else {
+                ACTION_SHY
             };
             return self.start_action(action, ctx.now);
         }
@@ -200,8 +213,11 @@ impl Autonomy {
     fn start_action(&mut self, action: u32, now: f32) -> Option<Decision> {
         let duration = match action {
             ACTION_WAVE => 3.2,
-            ACTION_DANCE => 6.0,
+            ACTION_DANCE => 5.6,
             ACTION_LOOK => 4.2,
+            ACTION_CHEER => 3.0,
+            ACTION_STRETCH => 4.2,
+            ACTION_SHY => 3.6,
             _ => return Some(Decision::Idle),
         };
         self.acting = Some(Acting {
@@ -211,11 +227,17 @@ impl Autonomy {
         Some(Decision::Action(action))
     }
 
+    /// Trigger a short reactive gesture (e.g. Cheer or Shy after being petted)
+    /// that automatically returns to idle when done.
+    pub fn trigger_reaction(&mut self, action: u32, now: f32) -> Option<Decision> {
+        self.start_action(action, now)
+    }
+
     fn interval(&mut self) -> f32 {
         if self.fast {
             self.rng.range(2.0, 4.0)
         } else {
-            self.rng.range(14.0, 30.0)
+            self.rng.range(9.0, 19.0)
         }
     }
 }

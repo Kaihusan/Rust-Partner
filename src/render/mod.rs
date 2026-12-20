@@ -11,9 +11,11 @@ mod expression;
 pub mod font;
 mod gltf_loader;
 mod retarget;
+mod spring;
 pub mod ui;
 pub use animation::Expression;
-use gltf_loader::{AlphaMode, LoadedModel, TextureData, Vertex};
+use animation::ExpressionVisuals;
+use gltf_loader::{AlphaMode, InteractionMotion, LoadedModel, NodeData, TextureData, Vertex};
 
 use crate::i18n::Language;
 
@@ -36,12 +38,70 @@ pub enum RenderStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaterialKind {
+    Cloth = 0,
+    Face = 1,
+    Hair = 2,
+    Eye = 3,
+    Metal = 4,
+    Fx = 5,
+}
+
+impl MaterialKind {
+    fn classify(material_name: &str, alpha_mode: AlphaMode, metallic_factor: f32) -> Self {
+        let lower = material_name.to_ascii_lowercase();
+        if alpha_mode == AlphaMode::Blend || lower.contains("fx") || lower.contains("effect") {
+            Self::Fx
+        } else if lower.contains("eye") || lower.contains("iris") {
+            Self::Eye
+        } else if lower.contains("face") || lower.contains("skin") || lower.contains("head") {
+            Self::Face
+        } else if lower.contains("hair") || lower.contains("bangs") {
+            Self::Hair
+        } else if lower.contains("item") || lower.contains("metal") || metallic_factor >= 0.2 {
+            Self::Metal
+        } else {
+            Self::Cloth
+        }
+    }
+
+    fn as_f32(self) -> f32 {
+        self as u32 as f32
+    }
+
+    fn casts_outline(self) -> bool {
+        !matches!(self, Self::Eye | Self::Fx)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GlobalsUniform {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 4],
     eye: [f32; 4],
+    /// x = ambient multiplier, y = overlay opacity, z = blink closure, w = outline alpha.
+    params: [f32; 4],
+    /// xy = smoothed eye gaze (-1..1), z = outline thickness scale, w = elapsed time.
+    gaze_params: [f32; 4],
+    /// xyz = world-space forward direction of the character's head/body for clean anime face shading.
+    head_forward: [f32; 4],
+    /// Morph target weights 0..3: blink_L, blink_R, happy_L, happy_R.
+    morph_weights_0: [f32; 4],
+    /// Morph target weights 4..7: wide_eyes, angry_eyes, sad_eyes, unused.
+    morph_weights_1: [f32; 4],
+    /// x = cheek blush, y = upper-face gloom, z = unused, w = eye sparkle.
+    face_fx: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShadowUniform {
+    view_proj: [[f32; 4]; 4],
+    /// xyz = shadow center in world space, w = radius_x.
+    center_rx: [f32; 4],
+    /// x = radius_z, y = opacity, z = softness, w = unused.
     params: [f32; 4],
 }
 
@@ -63,6 +123,8 @@ struct ModelUniform {
     /// Eye centre in model space: x = distance from the centre line, y = height.
     /// Only used by the eye primitive (see params.w).
     eye: [f32; 4],
+    /// Morph target metadata: x = vertex_count, y = morph_target_count (0..8).
+    morph_info: [f32; 4],
 }
 
 const MAX_JOINTS: usize = 512;
@@ -72,10 +134,10 @@ const MAX_JOINTS: usize = 512;
 const FACE_DECAL_RECT: [f32; 4] = [0.36, 0.36, 0.64, 0.66];
 /// Three-quarter presentation angle used while idle and during gestures.
 const BASE_YAW: f32 = 0.38;
-/// Turn the body toward the direction of travel. Quarter turns read as walking
-/// in profile instead of sideways sliding.
-const WALK_YAW_RIGHT: f32 = 1.57;
-const WALK_YAW_LEFT: f32 = -1.57;
+/// Turn the body toward the direction of travel in a natural three-quarter
+/// profile (~75°) so forward strides read clearly without turning flat 2D.
+const WALK_YAW_RIGHT: f32 = 1.32;
+const WALK_YAW_LEFT: f32 = -1.32;
 /// Render the scene at 2x and resolve it down to the overlay size. This keeps
 /// hair and cloth silhouettes smooth without relying on driver MSAA resolve,
 /// which is unstable on some transparent DirectComposition swapchains.
@@ -128,9 +190,12 @@ struct GpuPrimitive {
     emissive: [f32; 4],
     params: [f32; 4],
     alpha_mode: AlphaMode,
+    material_kind: MaterialKind,
     is_face: bool,
     is_eye: bool,
     eye_center: [f32; 2],
+    vertex_count: u32,
+    morph_target_count: u32,
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -152,9 +217,21 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     opaque_pipeline: wgpu::RenderPipeline,
     blend_pipeline: wgpu::RenderPipeline,
+    outline_pipeline: wgpu::RenderPipeline,
+    outline_enabled: bool,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_buffer: wgpu::Buffer,
+    shadow_bind_group: wgpu::BindGroup,
     ui_pipeline: wgpu::RenderPipeline,
     ui_text_pipeline: wgpu::RenderPipeline,
     ui_text_bind_group: wgpu::BindGroup,
+    ui_color_buffer: Option<wgpu::Buffer>,
+    ui_color_capacity: usize,
+    ui_color_count: u32,
+    ui_text_buffer: Option<wgpu::Buffer>,
+    ui_text_capacity: usize,
+    ui_text_count: u32,
+    ui_dirty: bool,
     ssaa_factor: u32,
     scene_view: wgpu::TextureView,
     scene_bind_group: wgpu::BindGroup,
@@ -168,6 +245,11 @@ pub struct Renderer {
     primitives: Vec<GpuPrimitive>,
     model_animation: gltf_loader::LoadedModel,
     retarget: Option<retarget::RetargetSet>,
+    spring: spring::SpringSolver,
+    pose_scratch: Vec<NodeData>,
+    old_pose_scratch: Vec<NodeData>,
+    world_scratch: Vec<Mat4>,
+    palette_scratch: Vec<Mat4>,
     fit: Mat4,
     idle_time: f32,
     action: u32,
@@ -178,6 +260,10 @@ pub struct Renderer {
     transition_start: f32,
     pointer: Option<Vec2>,
     pointer_smooth: Vec2,
+    eye_gaze_smooth: Vec2,
+    /// Single critically-damped spring state for head/neck angles (pitch, yaw, roll).
+    head_angles: Vec3,
+    head_vel: Vec3,
     speech_amount: f32,
     opacity: f32,
     perch_scale: f32,
@@ -190,6 +276,14 @@ pub struct Renderer {
     /// walking the character turns toward the direction of travel so the walk
     /// clip does not look like sideways sliding.
     body_yaw: f32,
+    prev_body_yaw: f32,
+    prev_bob: Vec3,
+    dragging: bool,
+    drag_target_vel: Vec2,
+    drag_tilt_smooth: Vec2,
+    drag_amount_smooth: f32,
+    pet_impulse: f32,
+    pet_phase: f32,
     last_render_at: Option<f32>,
     blink_started: f32,
     blink_next_at: f32,
@@ -283,7 +377,7 @@ impl Renderer {
         surface.configure(&device, &config);
 
         // --- Load model ---
-        let model = gltf_loader::load(model_path)?;
+        let mut model = gltf_loader::load(model_path)?;
         let fit = model.fit_matrix();
         let retarget = if std::env::var_os("RP_NO_RETARGET").is_some() {
             None
@@ -297,6 +391,7 @@ impl Renderer {
                 }
             }
         };
+        let spring = spring::SpringSolver::from_skeleton(&model.nodes, &model.node_names);
 
         // --- Shader & pipeline ---
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -432,6 +527,16 @@ impl Renderer {
                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
                         count: None,
                     },
@@ -702,6 +807,165 @@ impl Renderer {
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             false,
         );
+        let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("model-outline-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_outline"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Front),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_outline"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let outline_enabled = std::env::var_os("RP_NO_OUTLINE").is_none();
+
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("contact-shadow-shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                struct ShadowUniform {
+                    view_proj: mat4x4<f32>,
+                    center_rx: vec4<f32>,
+                    params: vec4<f32>,
+                };
+                @group(0) @binding(0) var<uniform> shadow: ShadowUniform;
+
+                struct Out {
+                    @builtin(position) clip: vec4<f32>,
+                    @location(0) local: vec2<f32>,
+                };
+
+                @vertex
+                fn vs_main(@builtin(vertex_index) idx: u32) -> Out {
+                    var corners = array<vec2<f32>, 6>(
+                        vec2<f32>(-1.0, -1.0),
+                        vec2<f32>( 1.0, -1.0),
+                        vec2<f32>( 1.0,  1.0),
+                        vec2<f32>(-1.0, -1.0),
+                        vec2<f32>( 1.0,  1.0),
+                        vec2<f32>(-1.0,  1.0),
+                    );
+                    let c = corners[idx];
+                    let world = vec3<f32>(
+                        shadow.center_rx.x + c.x * shadow.center_rx.w,
+                        shadow.center_rx.y,
+                        shadow.center_rx.z + c.y * shadow.params.x,
+                    );
+                    var out: Out;
+                    out.clip = shadow.view_proj * vec4<f32>(world, 1.0);
+                    out.local = c;
+                    return out;
+                }
+
+                @fragment
+                fn fs_main(in: Out) -> @location(0) vec4<f32> {
+                    let r2 = dot(in.local, in.local);
+                    if r2 >= 1.0 {
+                        discard;
+                    }
+                    let core = exp(-r2 * 4.2);
+                    let edge = smoothstep(1.0, 0.0, r2);
+                    let alpha = clamp(core * edge * shadow.params.y, 0.0, 0.65);
+                    let tint = vec3<f32>(0.05, 0.04, 0.09);
+                    return vec4<f32>(tint * alpha, alpha);
+                }
+                "#
+                .into(),
+            ),
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("contact-shadow-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shadow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("contact-shadow-uniform"),
+            size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("contact-shadow-bind-group"),
+            layout: &shadow_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_buffer.as_entire_binding(),
+            }],
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("contact-shadow-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("contact-shadow-pipeline-layout"),
+                    bind_group_layouts: &[Some(&shadow_layout)],
+                    immediate_size: 0,
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit-shader"),
@@ -801,6 +1065,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
             ..Default::default()
         });
 
@@ -856,6 +1121,11 @@ impl Renderer {
             &skin_buffer,
             &decal_view,
         )?;
+        // Free CPU-side vertices, indices, and raw uncompressed RGBA textures now
+        // that everything lives in GPU buffers/textures.
+        model.release_cpu_mesh_data();
+        let node_count = model.nodes.len();
+        let joint_count = model.joints.len();
         for primitive in &primitives {
             let uniform = ModelUniform {
                 model: (fit * initial_mesh_world).to_cols_array_2d(),
@@ -865,7 +1135,7 @@ impl Renderer {
                 params: [
                     primitive.params[0],
                     primitive.params[1],
-                    0.0,
+                    primitive.material_kind.as_f32(),
                     if primitive.is_eye { 1.0 } else { 0.0 },
                 ],
                 expression: [0.0; 4],
@@ -875,6 +1145,12 @@ impl Renderer {
                     [0.0; 4]
                 },
                 eye: [primitive.eye_center[0], primitive.eye_center[1], 0.0, 0.0],
+                morph_info: [
+                    primitive.vertex_count as f32,
+                    primitive.morph_target_count as f32,
+                    0.0,
+                    0.0,
+                ],
             };
             queue.write_buffer(&primitive.model_buffer, 0, bytemuck::bytes_of(&uniform));
         }
@@ -889,9 +1165,21 @@ impl Renderer {
             config,
             opaque_pipeline,
             blend_pipeline,
+            outline_pipeline,
+            outline_enabled,
+            shadow_pipeline,
+            shadow_buffer,
+            shadow_bind_group,
             ui_pipeline,
             ui_text_pipeline,
             ui_text_bind_group,
+            ui_color_buffer: None,
+            ui_color_capacity: 0,
+            ui_color_count: 0,
+            ui_text_buffer: None,
+            ui_text_capacity: 0,
+            ui_text_count: 0,
+            ui_dirty: true,
             ssaa_factor,
             scene_view,
             scene_bind_group,
@@ -913,9 +1201,17 @@ impl Renderer {
             transition_start: 0.0,
             pointer: None,
             pointer_smooth: Vec2::ZERO,
+            eye_gaze_smooth: Vec2::ZERO,
+            head_angles: Vec3::ZERO,
+            head_vel: Vec3::ZERO,
             speech_amount: 0.0,
             model_animation: model,
             retarget,
+            spring,
+            pose_scratch: Vec::with_capacity(node_count),
+            old_pose_scratch: Vec::with_capacity(node_count),
+            world_scratch: vec![Mat4::IDENTITY; node_count],
+            palette_scratch: Vec::with_capacity(joint_count),
             opacity: 1.0,
             perch_scale: 1.0,
             expression: std::env::var("RP_EXPRESSION")
@@ -935,6 +1231,14 @@ impl Renderer {
             },
             facing: 0.0,
             body_yaw: BASE_YAW,
+            prev_body_yaw: BASE_YAW,
+            prev_bob: Vec3::ZERO,
+            dragging: false,
+            drag_target_vel: Vec2::ZERO,
+            drag_tilt_smooth: Vec2::ZERO,
+            drag_amount_smooth: 0.0,
+            pet_impulse: 0.0,
+            pet_phase: 0.0,
             last_render_at: None,
             blink_started: -1.0,
             blink_next_at: 2.2,
@@ -991,6 +1295,7 @@ impl Renderer {
             width * self.ssaa_factor,
             height * self.ssaa_factor,
         );
+        self.ui_dirty = true;
     }
 
     pub fn set_idle_time(&mut self, seconds: f32) {
@@ -1074,16 +1379,8 @@ impl Renderer {
             .get(1)
             .copied()
             .unwrap_or((Expression::Neutral, 0.0));
-        let a_weight = if a == Expression::Neutral {
-            0.0
-        } else {
-            a_amount.max(0.0)
-        };
-        let b_weight = if b == Expression::Neutral {
-            0.0
-        } else {
-            b_amount.max(0.0)
-        };
+        let a_weight = a_amount.max(0.0) * a.decal_strength();
+        let b_weight = b_amount.max(0.0) * b.decal_strength();
         let total = a_weight + b_weight;
         if total <= 1e-4 {
             return [0.0, 0.0, 0.0, 0.0];
@@ -1098,11 +1395,43 @@ impl Renderer {
         [layer_a, layer_b, blend, total.clamp(0.0, 1.0)]
     }
 
-    /// Overlay a small open-mouth decal while speaking. Surprise and Angry
-    /// already have their own open mouth, so leave those expressions alone.
+    /// Blend continuous morph target weights, cheek blush, eye sparkle, and
+    /// gentle head accent across active expressions.
+    fn expression_visuals(expressions: &[(Expression, f32)]) -> ExpressionVisuals {
+        let mut out = ExpressionVisuals::default();
+        for &(expr, amount) in expressions {
+            let w = amount.clamp(0.0, 1.2);
+            if w <= 1e-4 {
+                continue;
+            }
+            let v = expr.visuals();
+            for i in 0..8 {
+                out.morphs[i] += v.morphs[i] * w;
+            }
+            out.eye_sparkle += v.eye_sparkle * w;
+            out.cheek_blush += v.cheek_blush * w;
+            out.face_gloom += v.face_gloom * w;
+            for i in 0..3 {
+                out.head_accent[i] += v.head_accent[i] * w;
+            }
+        }
+        for m in &mut out.morphs {
+            *m = m.clamp(0.0, 1.0);
+        }
+        out.eye_sparkle = out.eye_sparkle.clamp(0.0, 1.0);
+        out.cheek_blush = out.cheek_blush.clamp(0.0, 1.0);
+        out.face_gloom = out.face_gloom.clamp(0.0, 1.0);
+        out
+    }
+
+    /// Overlay a small open-mouth decal while speaking. Surprise, Angry, and
+    /// Excited already have open mouths, so leave those expressions alone.
     fn speech_decal(&self, mut decal: [f32; 4], t: f32) -> [f32; 4] {
         if self.speech_amount <= 0.01
-            || matches!(self.expression, Expression::Surprise | Expression::Angry)
+            || matches!(
+                self.expression,
+                Expression::Surprise | Expression::Angry | Expression::Excited
+            )
         {
             return decal;
         }
@@ -1137,28 +1466,52 @@ impl Renderer {
     }
 
     pub fn set_language(&mut self, language: Language) {
-        self.ui.language = language;
+        if self.ui.language != language {
+            self.ui.language = language;
+            self.ui_dirty = true;
+        }
     }
 
     pub fn set_speech(&mut self, text: Option<String>, alpha: f32) {
-        self.speech_amount = if text.is_some() {
+        let clamped = if text.is_some() {
             alpha.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        self.ui.speech = text.map(|text| ui::SpeechState { text, alpha });
+        let changed = self.ui.speech.as_ref().map(|s| (&s.text, s.alpha))
+            != text.as_ref().map(|t| (t, alpha));
+        self.speech_amount = clamped;
+        if changed {
+            self.ui.speech = text.map(|text| ui::SpeechState { text, alpha });
+            self.ui_dirty = true;
+        }
     }
 
     pub fn set_menu(&mut self, anchor: Option<Vec2>, hover: Option<ui::MenuItem>) {
-        self.ui.menu = anchor.map(|anchor| ui::MenuState { anchor, hover });
+        let changed =
+            self.ui.menu.as_ref().map(|m| (m.anchor, m.hover)) != anchor.map(|a| (a, hover));
+        if changed {
+            self.ui.menu = anchor.map(|anchor| ui::MenuState { anchor, hover });
+            self.ui_dirty = true;
+        }
     }
 
     pub fn set_settings(&mut self, open: bool, hover: Option<ui::SettingsItem>) {
-        self.ui.settings = open.then_some(ui::SettingsState { hover });
+        let next = open.then_some(hover);
+        let prev = self.ui.settings.as_ref().map(|s| s.hover);
+        if prev != next {
+            self.ui.settings = open.then_some(ui::SettingsState { hover });
+            self.ui_dirty = true;
+        }
     }
 
     pub fn set_chat(&mut self, text: Option<String>, caret: bool) {
-        self.ui.chat = text.map(|text| ui::ChatState { text, caret });
+        let changed =
+            self.ui.chat.as_ref().map(|c| (&c.text, c.caret)) != text.as_ref().map(|t| (t, caret));
+        if changed {
+            self.ui.chat = text.map(|text| ui::ChatState { text, caret });
+            self.ui_dirty = true;
+        }
     }
 
     pub fn set_ui_status(
@@ -1170,12 +1523,21 @@ impl Renderer {
         autostart: bool,
         llm_online: bool,
     ) {
-        self.ui.autonomy = autonomy;
-        self.ui.perch = perch;
-        self.ui.vision = vision;
-        self.ui.vision_available = vision_available;
-        self.ui.autostart = autostart;
-        self.ui.llm_online = llm_online;
+        if self.ui.autonomy != autonomy
+            || self.ui.perch != perch
+            || self.ui.vision != vision
+            || self.ui.vision_available != vision_available
+            || self.ui.autostart != autostart
+            || self.ui.llm_online != llm_online
+        {
+            self.ui.autonomy = autonomy;
+            self.ui.perch = perch;
+            self.ui.vision = vision;
+            self.ui.vision_available = vision_available;
+            self.ui.autostart = autostart;
+            self.ui.llm_online = llm_online;
+            self.ui_dirty = true;
+        }
     }
 
     /// -1 faces left, 1 faces right, 0 is neutral. Used only for a subtle lean
@@ -1190,32 +1552,107 @@ impl Renderer {
         self.perch_scale = if active { scale.clamp(0.2, 1.0) } else { 1.0 };
     }
 
-    fn draw_ui(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Feed overlay drag motion so the character leans, dangles legs, and swings
+    /// hair/skirt naturally with inertia while being carried.
+    pub fn set_drag_state(&mut self, dragging: bool, screen_delta: Vec2) {
+        self.dragging = dragging;
+        if dragging {
+            // Normalize pixel delta per event into a bounded impulse target.
+            self.drag_target_vel = (self.drag_target_vel + screen_delta * 0.032)
+                .clamp(Vec2::splat(-1.5), Vec2::splat(1.5));
+        } else {
+            self.drag_target_vel = Vec2::ZERO;
+        }
+    }
+
+    /// Trigger a soft spring head-nod and hair bounce when the user pets her.
+    pub fn trigger_pet(&mut self) {
+        self.pet_impulse = 1.0;
+        self.pet_phase = 0.0;
+    }
+
+    /// Whether an active animation transition, drag physics, pet bounce, or
+    /// gesture is running (used by the adaptive FPS scheduler).
+    pub fn is_motion_active(&self) -> bool {
+        self.action != 0
+            || self.transition_from.is_some()
+            || self.expression_from.is_some()
+            || self.dragging
+            || self.drag_amount_smooth > 0.02
+            || self.pet_impulse > 0.02
+            || self.speech_amount > 0.01
+            || (self.body_yaw - self.prev_body_yaw).abs() > 0.002
+    }
+
+    /// Reset spring inertia and render delta clock after resuming from a hidden/paused state.
+    pub fn on_resumed_visibility(&mut self) {
+        self.last_render_at = None;
+        self.spring.reset();
+    }
+
+    /// Upload UI geometry into persistent GPU vertex buffers only when the UI
+    /// state has changed, avoiding per-frame GPU buffer allocations.
+    fn sync_ui_buffers(&mut self) {
+        if !self.ui_dirty {
+            return;
+        }
+        self.ui_dirty = false;
         let mesh = ui::build(&self.ui, self.config.width, self.config.height);
+
+        self.ui_color_count = mesh.color.len() as u32;
         if !mesh.color.is_empty() {
-            let buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let bytes = bytemuck::cast_slice(&mesh.color);
+            if bytes.len() > self.ui_color_capacity {
+                let cap = bytes.len().next_power_of_two().max(4096);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ui-color-vertices"),
-                    contents: bytemuck::cast_slice(&mesh.color),
-                    usage: wgpu::BufferUsages::VERTEX,
+                    size: cap as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
                 });
+                self.ui_color_buffer = Some(buffer);
+                self.ui_color_capacity = cap;
+            }
+            if let Some(buffer) = &self.ui_color_buffer {
+                self.queue.write_buffer(buffer, 0, bytes);
+            }
+        }
+
+        self.ui_text_count = mesh.text.len() as u32;
+        if !mesh.text.is_empty() {
+            let bytes = bytemuck::cast_slice(&mesh.text);
+            if bytes.len() > self.ui_text_capacity {
+                let cap = bytes.len().next_power_of_two().max(4096);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ui-text-vertices"),
+                    size: cap as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.ui_text_buffer = Some(buffer);
+                self.ui_text_capacity = cap;
+            }
+            if let Some(buffer) = &self.ui_text_buffer {
+                self.queue.write_buffer(buffer, 0, bytes);
+            }
+        }
+    }
+
+    fn draw_ui(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.ui_color_count > 0
+            && let Some(buffer) = &self.ui_color_buffer
+        {
             pass.set_pipeline(&self.ui_pipeline);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..mesh.color.len() as u32, 0..1);
+            pass.draw(0..self.ui_color_count, 0..1);
         }
-        if !mesh.text.is_empty() {
-            let buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("ui-text-vertices"),
-                    contents: bytemuck::cast_slice(&mesh.text),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
+        if self.ui_text_count > 0
+            && let Some(buffer) = &self.ui_text_buffer
+        {
             pass.set_pipeline(&self.ui_text_pipeline);
             pass.set_bind_group(0, &self.ui_text_bind_group, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..mesh.text.len() as u32, 0..1);
+            pass.draw(0..self.ui_text_count, 0..1);
         }
     }
 
@@ -1225,6 +1662,10 @@ impl Renderer {
             2 => animation::ActionState::selected(animation::Action::Dance, t - started),
             3 => animation::ActionState::selected(animation::Action::LookAround, t - started),
             4 => animation::ActionState::selected(animation::Action::Walk, t - started),
+            5 => animation::ActionState::selected(animation::Action::Talk, t - started),
+            6 => animation::ActionState::selected(animation::Action::Cheer, t - started),
+            7 => animation::ActionState::selected(animation::Action::Stretch, t - started),
+            8 => animation::ActionState::selected(animation::Action::Shy, t - started),
             _ => animation::ActionState::idle(t),
         }
     }
@@ -1288,68 +1729,247 @@ impl Renderer {
         let gaze_target = self.pointer.unwrap_or(Vec2::ZERO);
         let gaze_follow = 1.0 - (-dt * 5.5).exp();
         self.pointer_smooth = self.pointer_smooth.lerp(gaze_target, gaze_follow);
+        // Eyes lead the head: faster exponential response plus tiny idle micro-saccades.
+        let eye_follow = 1.0 - (-dt * 14.0).exp();
+        self.eye_gaze_smooth = self.eye_gaze_smooth.lerp(gaze_target, eye_follow);
+        let saccade = Vec2::new(
+            (t * 0.73).sin() * 0.06 + (t * 2.13 + 0.8).sin() * 0.03,
+            (t * 0.51 + 1.2).sin() * 0.04,
+        );
+        let eye_gaze = (self.eye_gaze_smooth + saccade).clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
         let gaze = (self.pointer_smooth + Vec2::new(self.facing * 0.55, 0.0))
             .clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
         let (expression_mix, expression_count) = self.expression_mix();
         let expressions = &expression_mix[..expression_count];
+        let visuals = Self::expression_visuals(expressions);
         let decal = self.speech_decal(Self::decal_mix(expressions), t);
-        let (sampled, mesh_world, mut bob) = self.model_animation.sample_current(
+
+        // Smooth drag physics and pet bounce with frame-rate-independent damping.
+        let drag_target = if self.dragging { 1.0 } else { 0.0 };
+        self.drag_amount_smooth +=
+            (drag_target - self.drag_amount_smooth) * (1.0 - (-dt * 11.0).exp());
+        self.drag_tilt_smooth = self
+            .drag_tilt_smooth
+            .lerp(self.drag_target_vel, 1.0 - (-dt * 10.0).exp());
+        self.drag_target_vel *= (-dt * 14.0).exp();
+
+        let pet_bounce = if self.pet_impulse > 0.002 {
+            self.pet_phase += dt * 11.5;
+            self.pet_impulse *= (-dt * 4.2).exp();
+            self.pet_phase.sin() * self.pet_impulse
+        } else {
+            self.pet_impulse = 0.0;
+            0.0
+        };
+        let interaction = InteractionMotion {
+            drag_tilt: self.drag_tilt_smooth,
+            drag_amount: self.drag_amount_smooth,
+            pet_bounce,
+        };
+
+        // 1. Sample the active mocap/anime action's local TRS pose into scratch storage.
+        let mut bob = self.model_animation.sample_action_pose_into(
             t,
             action,
-            gaze,
             self.retarget.as_ref(),
-            expressions,
+            &mut self.pose_scratch,
         );
-        let mut pose = sampled;
+
+        // 2. Crossfade cleanly in TRS space (Vec3::lerp + shortest-arc Quat::slerp).
         let mut transition_done = false;
         if let Some((old_id, old_started)) = self.transition_from {
             let elapsed = (self.idle_time - self.transition_start).max(0.0);
-            let raw = (elapsed / 0.30).clamp(0.0, 1.0);
+            let raw = (elapsed / 0.36).clamp(0.0, 1.0);
             let blend = raw * raw * (3.0 - 2.0 * raw);
             if raw >= 1.0 {
                 transition_done = true;
             } else {
                 let old_action = Self::action_state(old_id, old_started, self.idle_time);
-                let (old_pose, _, old_bob) = self.model_animation.sample_current(
+                let old_bob = self.model_animation.sample_action_pose_into(
                     t,
                     old_action,
-                    gaze,
                     self.retarget.as_ref(),
-                    expressions,
+                    &mut self.old_pose_scratch,
                 );
-                for (dst, old) in pose.iter_mut().zip(old_pose) {
-                    *dst = Mat4::from_cols(
-                        old.x_axis.lerp(dst.x_axis, blend),
-                        old.y_axis.lerp(dst.y_axis, blend),
-                        old.z_axis.lerp(dst.z_axis, blend),
-                        old.w_axis.lerp(dst.w_axis, blend),
-                    );
-                }
+                LoadedModel::blend_nodes(&self.old_pose_scratch, &mut self.pose_scratch, blend);
                 bob = old_bob.lerp(bob, blend);
             }
         }
         if transition_done {
             self.transition_from = None;
         }
-        for (dst, src) in self.skin_matrices.iter_mut().zip(pose) {
+
+        // 3. Single critically-damped spring head controller combining gaze,
+        //    curious look-around sweep, expression accent, and pet nod.
+        let gaze_scale = match action.action {
+            animation::Action::LookAround => 0.20,
+            animation::Action::Walk => 0.45,
+            animation::Action::Dance => 0.45,
+            animation::Action::Stretch => 0.35,
+            _ => 0.85,
+        };
+        let look_sweep = if matches!(action.action, animation::Action::LookAround) {
+            (action.phase * 1.45).sin() * 0.28
+        } else {
+            0.0
+        };
+        let gaze_strength = gaze.length().min(1.0) * gaze_scale;
+        let gaze_dir = gaze.normalize_or_zero();
+        let target_head = Vec3::new(
+            (gaze_dir.y * gaze_strength * 0.14 + visuals.head_accent[0] + pet_bounce * 0.05)
+                .clamp(-0.14, 0.20),
+            (-gaze_dir.x * gaze_strength * 0.34 + visuals.head_accent[1] + look_sweep)
+                .clamp(-0.42, 0.42),
+            (gaze_dir.x * gaze_strength * 0.04 + visuals.head_accent[2] + pet_bounce * 0.04)
+                .clamp(-0.16, 0.16),
+        );
+        let spring_dt = dt.clamp(0.0, 0.05);
+        if spring_dt > 1e-5 {
+            // Second-order critically damped spring (natural smooth acceleration & settle)
+            let stiffness = 58.0;
+            let damping = 15.2;
+            let accel = (target_head - self.head_angles) * stiffness - self.head_vel * damping;
+            self.head_vel += accel * spring_dt;
+            self.head_angles += self.head_vel * spring_dt;
+        } else {
+            self.head_angles = target_head;
+            self.head_vel = Vec3::ZERO;
+        }
+
+        self.model_animation.apply_overlays(
+            &mut self.pose_scratch,
+            t,
+            self.head_angles,
+            interaction,
+            expressions,
+        );
+
+        // 4. Step real-time spring physics for hair, skirt, and ribbon chains.
+        let cloth_energy = match action.action {
+            animation::Action::Idle => 1.0,
+            animation::Action::Walk => 1.75,
+            animation::Action::Wave => 1.45,
+            animation::Action::Dance => 2.20,
+            animation::Action::LookAround => 1.25,
+            animation::Action::Talk => 1.15,
+            animation::Action::Cheer => 2.40,
+            animation::Action::Stretch => 1.15,
+            animation::Action::Shy => 0.90,
+        };
+        let yaw_vel = if dt > 1e-4 {
+            ((self.body_yaw - self.prev_body_yaw) / dt).clamp(-10.0, 10.0)
+        } else {
+            0.0
+        };
+        let bob_vel = if dt > 1e-4 {
+            ((bob - self.prev_bob) / dt).clamp(Vec3::splat(-4.0), Vec3::splat(4.0))
+        } else {
+            Vec3::ZERO
+        };
+        self.prev_body_yaw = self.body_yaw;
+        self.prev_bob = bob;
+
+        // Combine yaw swing, body bob, mouse drag inertia, and pet jiggle into
+        // a model-space acceleration vector for the spring bones.
+        let external_accel = Vec3::new(
+            -self.drag_tilt_smooth.x * 7.5 - yaw_vel * 0.85 - bob_vel.x * 5.0,
+            self.drag_tilt_smooth.y * 5.5 - bob_vel.y * 6.5 - pet_bounce.abs() * 1.8,
+            -yaw_vel.abs() * 0.45,
+        );
+        self.spring
+            .step(&mut self.pose_scratch, dt, t, cloth_energy, external_accel);
+
+        // 5. Compute final skinning palette once (zero heap allocations).
+        let mesh_world = self.model_animation.skin_from_nodes_into(
+            &self.pose_scratch,
+            &mut self.world_scratch,
+            &mut self.palette_scratch,
+        );
+        let active_joints = self.palette_scratch.len().min(self.skin_matrices.len());
+        for (dst, src) in self
+            .skin_matrices
+            .iter_mut()
+            .zip(self.palette_scratch.iter())
+        {
             dst.0 = src.to_cols_array_2d();
         }
-        self.queue.write_buffer(
-            &self.skin_buffer,
-            0,
-            bytemuck::cast_slice(&self.skin_matrices),
-        );
+        if active_joints > 0 {
+            self.queue.write_buffer(
+                &self.skin_buffer,
+                0,
+                bytemuck::cast_slice(&self.skin_matrices[..active_joints]),
+            );
+        }
         let idle = Mat4::IDENTITY;
 
+        let view_proj = self.current_view_proj();
+        let camera_eye = match self.camera {
+            CameraMode::Full => [0.0, 0.08, 5.4, 1.0],
+            CameraMode::Face => [0.46, 0.64, 1.46, 1.0],
+        };
+        // Approximate world-space forward direction of the character's head so
+        // stylized anime face shading stays luminous regardless of body yaw.
+        let head_yaw = self.body_yaw - gaze.x * 0.42;
+        let head_forward = Vec3::new(head_yaw.sin(), -gaze.y * 0.14, head_yaw.cos()).normalize();
+        let blink = self.blink_amount(t);
+        // Combine blink smoothly with 3D eyelid morph targets without double-closing
+        // an eye that is already smiling shut (^_^ / wink).
+        let blink_l = visuals.morphs[0]
+            .max(blink * (1.0 - visuals.morphs[2]))
+            .clamp(0.0, 1.0);
+        let blink_r = visuals.morphs[1]
+            .max(blink * (1.0 - visuals.morphs[3]))
+            .clamp(0.0, 1.0);
         let globals = GlobalsUniform {
-            view_proj: self.current_view_proj().to_cols_array_2d(),
-            light_dir: [-0.35, 0.55, 0.75, 0.0],
-            eye: [0.0, 0.08, 5.4, 1.0],
-            params: [0.35, self.opacity, self.blink_amount(t), 0.0],
+            view_proj: view_proj.to_cols_array_2d(),
+            light_dir: [-0.32, 0.52, 0.79, 0.0],
+            eye: camera_eye,
+            params: [0.35, self.opacity, blink, 1.0],
+            gaze_params: [
+                eye_gaze.x,
+                eye_gaze.y,
+                self.perch_scale.sqrt().clamp(0.65, 1.0),
+                t,
+            ],
+            head_forward: [head_forward.x, head_forward.y, head_forward.z, 0.0],
+            morph_weights_0: [blink_l, blink_r, visuals.morphs[2], visuals.morphs[3]],
+            morph_weights_1: [
+                visuals.morphs[4],
+                visuals.morphs[5],
+                visuals.morphs[6],
+                visuals.morphs[7],
+            ],
+            face_fx: [
+                visuals.cheek_blush,
+                visuals.face_gloom,
+                0.0,
+                visuals.eye_sparkle,
+            ],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
+        // Soft contact shadow directly under the character's soles (y = -0.89).
+        let shadow_lift = (1.0 - (bob.y.max(0.0) * 6.0)).clamp(0.45, 1.0);
+        let shadow = ShadowUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            center_rx: [
+                bob.x * self.perch_scale,
+                -0.888,
+                0.0,
+                0.34 * self.perch_scale * (0.92 + 0.08 * shadow_lift),
+            ],
+            params: [
+                0.24 * self.perch_scale * (0.92 + 0.08 * shadow_lift),
+                0.42 * shadow_lift * self.opacity,
+                1.0,
+                0.0,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.shadow_buffer, 0, bytemuck::bytes_of(&shadow));
+
+        self.sync_ui_buffers();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1385,7 +2005,7 @@ impl Renderer {
                 params: [
                     prim.params[0],
                     prim.params[1],
-                    0.0,
+                    prim.material_kind.as_f32(),
                     if prim.is_eye { 1.0 } else { 0.0 },
                 ],
                 expression: if prim.is_face { decal } else { [0.0; 4] },
@@ -1395,6 +2015,12 @@ impl Renderer {
                     [0.0; 4]
                 },
                 eye: [prim.eye_center[0], prim.eye_center[1], 0.0, 0.0],
+                morph_info: [
+                    prim.vertex_count as f32,
+                    prim.morph_target_count as f32,
+                    0.0,
+                    0.0,
+                ],
             };
             self.queue
                 .write_buffer(&prim.model_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1430,7 +2056,25 @@ impl Renderer {
                 multiview_mask: None,
             });
 
+            if self.camera == CameraMode::Full {
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            if self.outline_enabled {
+                pass.set_pipeline(&self.outline_pipeline);
+                for prim in &self.primitives {
+                    if !prim.material_kind.casts_outline() {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &prim.bind_group, &[]);
+                    pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                    pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                }
+            }
             let mut blend = false;
             pass.set_pipeline(&self.opaque_pipeline);
             for prim in &self.primitives {
@@ -1602,9 +2246,6 @@ fn animations_dir(model_path: &Path) -> std::path::PathBuf {
     if let Ok(directory) = std::env::var("RP_ANIMATIONS") {
         return std::path::PathBuf::from(directory);
     }
-    // A custom model usually lives in the same `assets/models` tree, so prefer
-    // the sibling `assets/animations` directory before falling back to the
-    // project copy used by development builds.
     if let Some(assets) = model_path.parent().and_then(|parent| parent.parent()) {
         let candidate = assets.join("animations");
         if candidate.is_dir() {
@@ -1615,10 +2256,15 @@ fn animations_dir(model_path: &Path) -> std::path::PathBuf {
 }
 
 fn scene_ssaa_factor(width: u32, height: u32) -> u32 {
-    let scaled_width = width as u64 * PREFERRED_SSAA_FACTOR as u64;
-    let scaled_height = height as u64 * PREFERRED_SSAA_FACTOR as u64;
+    let preferred = std::env::var("RP_SSAA")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| v.clamp(1, 2))
+        .unwrap_or(PREFERRED_SSAA_FACTOR);
+    let scaled_width = width as u64 * preferred as u64;
+    let scaled_height = height as u64 * preferred as u64;
     if scaled_width * scaled_height <= MAX_SCENE_PIXELS {
-        PREFERRED_SSAA_FACTOR
+        preferred
     } else {
         1
     }
@@ -1666,6 +2312,40 @@ fn create_scene_view(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+/// Fast 2x2 box-filter downsample for RGBA8 mipmap generation.
+/// Much faster than `image::imageops::resize` and avoids cloning mip level 0.
+fn downsample_rgba_2x2(src: &[u8], src_w: u32, src_h: u32) -> (Vec<u8>, u32, u32) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    for y in 0..dst_h as usize {
+        let sy0 = (y * 2).min(sh - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let row0 = sy0 * sw * 4;
+        let row1 = sy1 * sw * 4;
+        let dst_row = y * dst_w as usize * 4;
+        for x in 0..dst_w as usize {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let i00 = row0 + sx0 * 4;
+            let i10 = row0 + sx1 * 4;
+            let i01 = row1 + sx0 * 4;
+            let i11 = row1 + sx1 * 4;
+            let out = dst_row + x * 4;
+            for c in 0..4 {
+                let sum = src[i00 + c] as u32
+                    + src[i10 + c] as u32
+                    + src[i01 + c] as u32
+                    + src[i11 + c] as u32;
+                dst[out + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dst, dst_w, dst_h)
+}
+
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1699,39 +2379,63 @@ fn upload_texture(
         view_formats: &[],
     });
 
-    let mut level = image::RgbaImage::from_raw(width, height, data.rgba.clone())
-        .unwrap_or_else(|| image::RgbaImage::from_pixel(width, height, image::Rgba([255; 4])));
-    let mut level_width = width;
-    let mut level_height = height;
-    for mip in 0..mip_level_count {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: mip,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            level.as_raw(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * level_width),
-                rows_per_image: Some(level_height),
-            },
-            wgpu::Extent3d {
-                width: level_width,
-                height: level_height,
-                depth_or_array_layers: 1,
-            },
-        );
-        if mip + 1 < mip_level_count {
-            level_width = (level_width / 2).max(1);
-            level_height = (level_height / 2).max(1);
-            level = image::imageops::resize(
-                &level,
-                level_width,
-                level_height,
-                image::imageops::FilterType::Triangle,
+    let expected_len = (width as usize) * (height as usize) * 4;
+    let fallback;
+    let mip0: &[u8] = if data.rgba.len() == expected_len {
+        &data.rgba
+    } else {
+        fallback = vec![255u8; expected_len];
+        &fallback
+    };
+
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        mip0,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    if mip_level_count > 1 {
+        let (mut buf, mut level_w, mut level_h) = downsample_rgba_2x2(mip0, width, height);
+        for mip in 1..mip_level_count {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &buf,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * level_w),
+                    rows_per_image: Some(level_h),
+                },
+                wgpu::Extent3d {
+                    width: level_w,
+                    height: level_h,
+                    depth_or_array_layers: 1,
+                },
             );
+            if mip + 1 < mip_level_count {
+                let (next_buf, next_w, next_h) = downsample_rgba_2x2(&buf, level_w, level_h);
+                buf = next_buf;
+                level_w = next_w;
+                level_h = next_h;
+            }
         }
     }
     texture.create_view(&wgpu::TextureViewDescriptor::default())
@@ -1848,6 +2552,16 @@ fn build_primitives(
     skin_buffer: &wgpu::Buffer,
     decal_view: &wgpu::TextureView,
 ) -> anyhow::Result<Vec<GpuPrimitive>> {
+    // Share a single 1x1 white & flat-normal fallback and a dummy morph buffer
+    // across primitives that do not have morph targets.
+    let shared_white = white_texture(device, queue);
+    let shared_flat_normal = flat_normal_texture(device, queue);
+    let dummy_morph_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("dummy-morph-deltas"),
+        contents: bytemuck::cast_slice(&[[0.0f32; 4]]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+
     let mut result = Vec::new();
     for prim in &model.primitives {
         if prim.indices.is_empty() || prim.vertices.is_empty() {
@@ -1865,26 +2579,32 @@ fn build_primitives(
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let base_color_view = match &prim.base_color_texture {
-            Some(data) => upload_texture(device, queue, data, true),
-            None => white_texture(device, queue),
-        };
-        let normal_view = match &prim.normal_texture {
-            Some(data) => upload_texture(device, queue, data, false),
-            None => flat_normal_texture(device, queue),
-        };
-        let metallic_roughness_view = match &prim.metallic_roughness_texture {
-            Some(data) => upload_texture(device, queue, data, false),
-            None => white_texture(device, queue),
-        };
-        let occlusion_view = match &prim.occlusion_texture {
-            Some(data) => upload_texture(device, queue, data, false),
-            None => white_texture(device, queue),
-        };
-        let emissive_view = match &prim.emissive_texture {
-            Some(data) => upload_texture(device, queue, data, true),
-            None => white_texture(device, queue),
-        };
+        let base_color_owned = prim
+            .base_color_texture
+            .as_ref()
+            .map(|data| upload_texture(device, queue, data, true));
+        let normal_owned = prim
+            .normal_texture
+            .as_ref()
+            .map(|data| upload_texture(device, queue, data, false));
+        let mr_owned = prim
+            .metallic_roughness_texture
+            .as_ref()
+            .map(|data| upload_texture(device, queue, data, false));
+        let occlusion_owned = prim
+            .occlusion_texture
+            .as_ref()
+            .map(|data| upload_texture(device, queue, data, false));
+        let emissive_owned = prim
+            .emissive_texture
+            .as_ref()
+            .map(|data| upload_texture(device, queue, data, true));
+
+        let base_color_view = base_color_owned.as_ref().unwrap_or(&shared_white);
+        let normal_view = normal_owned.as_ref().unwrap_or(&shared_flat_normal);
+        let metallic_roughness_view = mr_owned.as_ref().unwrap_or(&shared_white);
+        let occlusion_view = occlusion_owned.as_ref().unwrap_or(&shared_white);
+        let emissive_view = emissive_owned.as_ref().unwrap_or(&shared_white);
 
         let mut flags = 0u32;
         if prim.normal_texture.is_some() {
@@ -1911,17 +2631,39 @@ fn build_primitives(
             prim.emissive_factor[2],
             flags as f32,
         ];
-        let params = [prim.normal_scale, prim.occlusion_strength, 0.0, 0.0];
-        let is_face = prim.material_name.to_ascii_lowercase().contains("face");
-        let eye_center = if prim.material_name.to_ascii_lowercase().contains("eye") {
+        let material_kind =
+            MaterialKind::classify(&prim.material_name, prim.alpha_mode, prim.metallic_factor);
+        let is_face = material_kind == MaterialKind::Face;
+        let eye_center = if material_kind == MaterialKind::Eye {
             eye_center(&prim.vertices)
         } else {
             None
         };
         let is_eye = eye_center.is_some();
         let eye_center = eye_center.unwrap_or([0.0; 2]);
+        let params = [
+            prim.normal_scale,
+            prim.occlusion_strength,
+            material_kind.as_f32(),
+            if is_eye { 1.0 } else { 0.0 },
+        ];
         let expression = [1.0, 1.0, 0.0, 0.0];
         let decal_rect = if is_face { FACE_DECAL_RECT } else { [0.0; 4] };
+        let vertex_count = prim.vertices.len() as u32;
+        let morph_target_count = prim.morph_target_count;
+        let owned_morph_buffer = if !prim.morph_deltas.is_empty() && morph_target_count > 0 {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("primitive-morph-deltas"),
+                    contents: bytemuck::cast_slice(&prim.morph_deltas),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            )
+        } else {
+            None
+        };
+        let morph_buffer = owned_morph_buffer.as_ref().unwrap_or(&dummy_morph_buffer);
+
         let uniform = ModelUniform {
             model: (model.fit_matrix() * prim.transform).to_cols_array_2d(),
             base_color: prim.base_color_factor,
@@ -1931,6 +2673,7 @@ fn build_primitives(
             expression,
             decal_rect,
             eye: [eye_center[0], eye_center[1], 0.0, 0.0],
+            morph_info: [vertex_count as f32, morph_target_count as f32, 0.0, 0.0],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("primitive-uniform"),
@@ -1948,7 +2691,7 @@ fn build_primitives(
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&base_color_view),
+                    resource: wgpu::BindingResource::TextureView(base_color_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1956,23 +2699,27 @@ fn build_primitives(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                    resource: wgpu::BindingResource::TextureView(normal_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&metallic_roughness_view),
+                    resource: wgpu::BindingResource::TextureView(metallic_roughness_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&occlusion_view),
+                    resource: wgpu::BindingResource::TextureView(occlusion_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&emissive_view),
+                    resource: wgpu::BindingResource::TextureView(emissive_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(decal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: morph_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -1988,9 +2735,12 @@ fn build_primitives(
             emissive,
             params,
             alpha_mode: prim.alpha_mode,
+            material_kind,
             is_face,
             is_eye,
             eye_center,
+            vertex_count,
+            morph_target_count,
         });
     }
     result.sort_by_key(|primitive| primitive.alpha_mode == AlphaMode::Blend);
@@ -2018,5 +2768,40 @@ mod tests {
             let open = speech_open(i as f32 * 0.013);
             assert!((0.0..=0.78).contains(&open), "open={open}");
         }
+    }
+
+    #[test]
+    fn material_kind_classifies_aemeath_materials() {
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Bangs", AlphaMode::Opaque, 0.0),
+            MaterialKind::Hair
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Hair", AlphaMode::Opaque, 0.0),
+            MaterialKind::Hair
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Face", AlphaMode::Opaque, 0.0),
+            MaterialKind::Face
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Eye", AlphaMode::Opaque, 0.0),
+            MaterialKind::Eye
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Item", AlphaMode::Opaque, 0.25),
+            MaterialKind::Metal
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Fx01", AlphaMode::Blend, 0.0),
+            MaterialKind::Fx
+        );
+        assert_eq!(
+            MaterialKind::classify("MI_R2T1AimisiMd10011Up01", AlphaMode::Opaque, 0.06),
+            MaterialKind::Cloth
+        );
+        assert!(!MaterialKind::Eye.casts_outline());
+        assert!(!MaterialKind::Fx.casts_outline());
+        assert!(MaterialKind::Hair.casts_outline());
     }
 }

@@ -1,0 +1,20 @@
+Bandai Namco Research Motiondataset (bandai_namco.glb)
+======================================================
+
+Source:
+  Bandai Namco Research Inc.
+  https://github.com/BandaiNamcoResearchInc/Bandai-Namco-Research-Motiondataset
+
+License:
+  Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
+  https://creativecommons.org/licenses/by-nc/4.0/
+
+Included retargeted motion clips (baked onto Aemeath Bip001 rig):
+  - Idle / LookAround : dataset-1_bye_feminine_001.bvh (standing segment)
+  - Wave              : dataset-2_wave-right-hand_feminine_001.bvh
+  - Dance             : dataset-1_dance-short_normal_001.bvh (front-facing segment)
+  - Walk              : dataset-1_walk_feminine_001.bvh (trimmed seamless stride loop)
+  - Talk              : dataset-1_guide_feminine_001.bvh
+  - Cheer             : dataset-2_wave-both-hands_youthful_001.bvh
+  - Stretch           : dataset-2_raise-up-both-hands_youthful_001.bvh
+  - Shy               : dataset-1_bow_not-confident_001.bvh
